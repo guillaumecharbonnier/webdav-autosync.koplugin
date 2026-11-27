@@ -350,21 +350,13 @@ local function filter_open_document_deletions(deletions, local_folder, open_docu
     return kept
 end
 
--- Build the batch-dialog title: entries grouped by direction, up to ~8
--- relpaths listed per group then "…and K more".
-local function describe_deletion_group(header, entries)
-    local MAX_LISTED = 8
-    local lines = { T(_("%1 (%2):"), header, tostring(#entries)) }
-    for i = 1, math.min(#entries, MAX_LISTED) do
-        table.insert(lines, "  " .. entries[i].rel)
-    end
-    if #entries > MAX_LISTED then
-        table.insert(lines, T(_("…and %1 more"), tostring(#entries - MAX_LISTED)))
-    end
-    return table.concat(lines, "\n")
-end
-
-local function build_deletions_title(deletions)
+-- Batch-dialog title: a COMPACT count summary. The file list itself must
+-- never live in the title zone — ButtonDialog only ever scrolls its
+-- BUTTON table, never the title — so a long list used to push the decision
+-- buttons past the screen bottom (the report that started this: dozens of
+-- deletions, unreachable buttons). The list goes into a scrollable body
+-- pane instead (see deletion_dialog_body); no capping needed any more.
+local function count_deletions(deletions)
     local local_gone, remote_gone = {}, {}
     for _, d in ipairs(deletions) do
         if d.kind == "local_gone" then
@@ -373,14 +365,78 @@ local function build_deletions_title(deletions)
             table.insert(remote_gone, d)
         end
     end
-    local sections = {}
+    return local_gone, remote_gone
+end
+
+local function build_deletions_title(deletions)
+    local local_gone, remote_gone = count_deletions(deletions)
+    local parts = {}
     if #local_gone > 0 then
-        table.insert(sections, describe_deletion_group(_("Deleted on device"), local_gone))
+        table.insert(parts, T(_("%1 deleted on device"), tostring(#local_gone)))
     end
     if #remote_gone > 0 then
-        table.insert(sections, describe_deletion_group(_("Deleted on server"), remote_gone))
+        table.insert(parts, T(_("%1 deleted on server"), tostring(#remote_gone)))
     end
-    return _("Files deleted since last sync.") .. "\n\n" .. table.concat(sections, "\n\n")
+    if #parts == 0 then
+        return _("Files deleted since last sync.")
+    end
+    return T(_("Files deleted since last sync (%1):"), tostring(#deletions))
+        .. " " .. table.concat(parts, ", ") .. "."
+end
+
+-- Full list for the scrollable body pane: every deleted file, grouped by
+-- direction. Empty string when there is nothing to show (defensive — the
+-- dialog only opens with a non-empty list).
+local function build_deletions_body(deletions)
+    local local_gone, remote_gone = count_deletions(deletions)
+    local lines = {}
+    local function group(header, entries)
+        if #entries == 0 then return end
+        table.insert(lines, header)
+        for _, d in ipairs(entries) do
+            table.insert(lines, "  " .. d.rel)
+        end
+    end
+    group(_("Deleted on device:"), local_gone)
+    if #local_gone > 0 and #remote_gone > 0 then
+        table.insert(lines, "")
+    end
+    group(_("Deleted on server:"), remote_gone)
+    return table.concat(lines, "\n")
+end
+
+-- Attach the file list to the batch dialog as a scrollable pane of capped
+-- height, so the title (counts) and the four decision buttons ALWAYS stay
+-- on screen and only the list scrolls. Widgets are required lazily — the
+-- offline test harnesses load runner without stubbing the whole widget
+-- tree unless they actually drive this dialog.
+local function deletion_dialog_body(dialog, deletions)
+    local text = build_deletions_body(deletions)
+    if text == "" then return end
+    local Font = require("ui/font")
+    local Geom = require("ui/geometry")
+    local Size = require("ui/size")
+    local TextBoxWidget = require("ui/widget/textboxwidget")
+    local ScrollableContainer = require("ui/widget/container/scrollablecontainer")
+    local Screen = require("device").screen
+    local avail_w = dialog:getAddedWidgetAvailableWidth()
+    local list = TextBoxWidget:new{
+        text = text,
+        face = Font:getFace("infofont"),
+        width = avail_w,
+    }
+    -- 45% of the screen max: leaves room for the count title, four button
+    -- rows and margins even at the largest UI font size. Shorter lists
+    -- shrink the pane to fit.
+    local cap = math.floor(Screen:getHeight() * 0.45)
+    local pane_h = math.min(list:getTextHeight() + 2 * Size.padding.default, cap)
+    local body = ScrollableContainer:new{
+        dimen = Geom:new{ w = avail_w, h = pane_h },
+        show_parent = dialog,
+        list,
+    }
+    body.not_focusable = true -- the decision buttons keep keyboard focus
+    dialog:addWidget(body)
 end
 
 -- Apply one choice ("delete" | "restore") to one deletion entry, updating
@@ -437,7 +493,8 @@ local function review_deletions_each(plan_obj, deletions, stats, on_done)
             and _("Deleted on device — propagate to server?")
             or _("Deleted on server — apply locally?")
         dialog = ButtonDialogTitle:new{
-            title = header .. "\n" .. entry.rel,
+            title = T(_("%1 (%2 of %3)"), header, tostring(idx), tostring(#deletions))
+                .. "\n" .. entry.rel,
             buttons = {
                 {{ text = _("Delete"),  callback = function() pick("delete")  end }},
                 {{ text = _("Restore"), callback = function() pick("restore") end }},
@@ -492,6 +549,7 @@ local function resolve_deletions_interactive(plan_obj, deletions, stats, on_done
         },
         tap_close_callback = function() choose("later", true) end,
     }
+    deletion_dialog_body(dialog, deletions)
     UIManager:show(dialog)
 end
 
