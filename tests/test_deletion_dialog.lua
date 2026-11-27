@@ -48,8 +48,15 @@ package.loaded["ui/widget/textboxwidget"] = {
 }
 package.loaded["ui/widget/container/scrollablecontainer"] = {
     new = function(_, t)
-        return { class = "ScrollableContainer", dimen = t.dimen,
-                 show_parent = t.show_parent, content = t[1] }
+        local o = { class = "ScrollableContainer", dimen = t.dimen,
+                    show_parent = t.show_parent, content = t[1],
+                    -- stand-in for the state ScrollableContainer lazily
+                    -- builds on first paint:
+                    _is_scrollable = true, _crop_h = 500, _calls = {},
+                    _scrollBy = function(sc, dx, dy)
+                        table.insert(sc._calls, { dx = dx, dy = dy })
+                    end }
+        return o
     end,
 }
 
@@ -62,6 +69,11 @@ function ButtonDialogTitleStub:getAddedWidgetAvailableWidth() return 600 end
 function ButtonDialogTitleStub:addWidget(w)
     self.added = self.added or {}
     table.insert(self.added, w)
+end
+-- ButtonDialog's real _onPageScrollToRow dereferences the button grid;
+-- any call from the TEXT pane is the device-crash regression.
+function ButtonDialogTitleStub:_onPageScrollToRow()
+    error("button-grid page-scroll bookkeeping called from text pane")
 end
 package.loaded["ui/widget/buttondialogtitle"] = {
     new = function(_, tbl)
@@ -153,6 +165,29 @@ check("short list shrinks the pane", (function()
     local b = dialogs[1].added[1]
     return b.dimen.h == 100 + 2 * 5
 end)())
+
+-- 1b: physical page keys (Forma side buttons). Regression for the device
+-- bomb: the stock ScrollableContainer key handlers notify ButtonDialog's
+-- button-grid bookkeeping, which nil-indexes the (absent) text-pane grid.
+-- The pane must instead page by a full crop and never call the notify
+-- (the stub's _onPageScrollToRow raises, so any call surfaces as a FAIL).
+scenario()
+runner.resolve_deletions_interactive(PLAN, mk_deletions(), fresh_stats(), function() end)
+local pane = dialogs[1].added[1]
+local ok_down, ret_down = pcall(pane.onScrollPageDown, pane)
+check("keys: PgFwd pages the pane down, no crash/notify",
+    ok_down and ret_down == true and pane._calls[1]
+    and pane._calls[1].dy == pane._crop_h,
+    tostring(ok_down) .. "/" .. tostring(ret_down))
+local ok_up, ret_up = pcall(pane.onScrollPageUp, pane)
+check("keys: PgBack pages the pane up",
+    ok_up and ret_up == true and pane._calls[2]
+    and pane._calls[2].dy == -pane._crop_h,
+    tostring(ok_up) .. "/" .. tostring(ret_up))
+pane._is_scrollable = false
+local ok_none, ret_none = pcall(pane.onScrollPageDown, pane)
+check("keys: non-scrollable pane leaves keys unhandled",
+    ok_none and ret_none == false)
 
 -- 2: Delete all -> every entry propagated, on_done exactly once.
 scenario()

@@ -436,6 +436,25 @@ local function deletion_dialog_body(dialog, deletions)
         list,
     }
     body.not_focusable = true -- the decision buttons keep keyboard focus
+    -- Physical PgFwd/PgBack (the Forma's page buttons) scroll through
+    -- ScrollableContainer's own key handlers — but those report the new
+    -- top row back to ButtonDialog for its BUTTON-grid focus bookkeeping,
+    -- which dereferences step_scroll_grid. A TextBoxWidget provides no
+    -- such grid, so the raw handlers nil-index and crash the widget
+    -- stack (bomb icon on the device; touch scrolling never hit it — the
+    -- swipe path skips this bookkeeping). Page without grid snapping and
+    -- skip the button-grid notify; not scrollable => not handled, so the
+    -- keys propagate like any other dialog key.
+    body.onScrollPageUp = function(sc)
+        if not sc._is_scrollable then return false end
+        sc:_scrollBy(0, -sc._crop_h)
+        return true
+    end
+    body.onScrollPageDown = function(sc)
+        if not sc._is_scrollable then return false end
+        sc:_scrollBy(0, sc._crop_h)
+        return true
+    end
     dialog:addWidget(body)
 end
 
