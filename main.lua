@@ -6,6 +6,8 @@ and auto-download or manually pull all files.
 --]]--
 
 local Dispatcher = require("dispatcher")
+local DataStorage = require("datastorage")
+local Event = require("ui/event")
 local InfoMessage = require("ui/widget/infomessage")
 local ConfirmBox = require("ui/widget/confirmbox")
 local UIManager = require("ui/uimanager")
@@ -16,6 +18,7 @@ local triggers = require("triggers")
 local runner = require("runner")
 local sync = require("sync")
 local ui = require("ui")
+local util = require("util")
 local T = require("ffi/util").template
 local _ = require("gettext")
 
@@ -41,6 +44,12 @@ function WebDAVSync:init()
         category = "none",
         event = "WebDAVProgressSyncNow",
         title = _("WebDAV sync reading progress now"),
+        general = true,
+    })
+    Dispatcher:registerAction("webdav_sync_all", {
+        category = "none",
+        event = "WebDAVSyncAllNow",
+        title = _("WebDAV sync everything now"),
         general = true,
     })
     triggers.bind(self)
@@ -112,8 +121,101 @@ local function inject_into_tools_order()
     end
 end
 
+-- First-level icon tab: the glyph. Core's icon set (resources/icons/mdlight)
+-- has no sync/refresh glyph, but IconWidget searches <data dir>/icons/
+-- BEFORE the built-in set (see frontend/ui/widget/iconwidget.lua), so the
+-- plugin ships its own SVG and self-installs it there. Copy runs only when
+-- the destination is missing or stale (size differs — covers plugin updates
+-- landing a new glyph through Storefront). Returns the icon name, or nil
+-- when the copy could not happen (caller falls back to a core glyph).
+local function ensure_tab_icon()
+    local function filesize(p)
+        local f = p and io.open(p, "rb")
+        if not f then return nil end
+        local s = f:seek("end")
+        f:close()
+        return s
+    end
+    local here = debug.getinfo(1, "S").source:gsub("^@", ""):match("^(.*)/[^/]*$")
+    local src = here and (here .. "/webdav_sync.svg")
+    local src_size = filesize(src)
+    if not src_size then return nil end
+    local dst = DataStorage:getDataDir() .. "/icons/webdav_sync.svg"
+    if filesize(dst) ~= src_size then
+        local dir = dst:match("^(.*)/[^/]*$")
+        if util.makePath(dir) then
+            local inf = io.open(src, "rb")
+            if inf then
+                local data = inf:read("*a")
+                inf:close()
+                local outf = io.open(dst, "wb")
+                if outf then
+                    outf:write(data)
+                    outf:close()
+                else
+                    logger.warn("webdav_autosync: cannot write tab icon " .. dst)
+                end
+            end
+        end
+    end
+    return filesize(dst) and "webdav_sync" or nil
+end
+
+-- Same in-memory technique as inject_into_tools_order, one level up: the
+-- icon row itself is the `KOMenu:menu_buttons` list of the core order
+-- modules. Registering our id there right after "tools" makes MenuSorter
+-- emit a top-level tab; the accompanying EMPTY order[id] table routes it
+-- through the submenu machinery, which is what keeps an action tab alive
+-- through the sorter's cleanup pass (core does exactly this for its
+-- `reader`/`plus_menu` tabs, and TouchMenu:switchMenuTab fires such a
+-- tab's `callback` directly on tap — the file-browser tab works this way).
+-- Degraded case: a user settings/*_menu_order.lua overriding the button
+-- row drops our entry — the sorting_hint then at least surfaces the item
+-- in the Tools panel instead of orphaning it.
+local function inject_into_buttons_order()
+    for _, order_path in ipairs({ "ui/elements/reader_menu_order",
+                                  "ui/elements/filemanager_menu_order" }) do
+        local ok, order = pcall(require, order_path)
+        if ok and type(order) == "table"
+                and type(order["KOMenu:menu_buttons"]) == "table" then
+            local buttons = order["KOMenu:menu_buttons"]
+            local already = false
+            for i = 1, #buttons do
+                if buttons[i] == "webdav_sync_all" then already = true break end
+            end
+            if not already then
+                local pos = #buttons + 1
+                for i = 1, #buttons do
+                    if buttons[i] == "tools" then pos = i + 1 break end
+                end
+                table.insert(buttons, pos, "webdav_sync_all")
+            end
+            if type(order.webdav_sync_all) ~= "table" then
+                order.webdav_sync_all = {}
+            end
+        end
+    end
+end
+
 function WebDAVSync:addToMainMenu(menu_items)
     inject_into_tools_order()
+    -- First-level icon tab (see inject_into_buttons_order for the
+    -- mechanism). One tap = sync everything in the background (progress +
+    -- books, one combined summary) and reload the open book in place if
+    -- the server had a newer copy — the tap is the consent, same contract
+    -- as the refresh button. `remember = false` keeps it out of the
+    -- "last opened tab" memory, so its callback can never fire on menu
+    -- open; only a direct tap runs it.
+    local tab_icon = ensure_tab_icon()
+    menu_items.webdav_sync_all = {
+        text = _("Sync everything"),
+        icon = tab_icon or "wifi",
+        remember = false,
+        sorting_hint = "tools",
+        help_text = _("Sync reading progress and books with the WebDAV server now. If the book you are reading changed on the server it is reloaded in place at your position."),
+        callback = function() self:onSyncEverythingTab() end,
+    }
+    inject_into_buttons_order()
     menu_items.webdav_sync = {
         text = _("WebDAV Sync"),
         sorting_hint = "tools",
@@ -238,6 +340,26 @@ function WebDAVSync:onWebDAVProgressSyncNow()
     settings.mark_auto_run()
     logger.info("webdav_autosync: trigger=manual_progress")
     self:doProgressSync({ manual = true })
+    return true
+end
+
+function WebDAVSync:onWebDAVSyncAllNow()
+    logger.info("webdav_autosync: trigger=gesture_all")
+    self:syncEverything()
+    return true
+end
+
+-- The icon tab's callback runs INSIDE TouchMenu:switchMenuTab, which then
+-- still rebuilds the (empty) tab panel — so close the menu first (core's
+-- own file-browser tab closes the menu from its tab callback too) and
+-- start the chain on the next tick, outside the menu's own flow.
+function WebDAVSync:onSyncEverythingTab()
+    if self.ui.document then
+        self.ui:handleEvent(Event:new("CloseReaderMenu"))
+    else
+        self.ui:handleEvent(Event:new("CloseFileManagerMenu"))
+    end
+    UIManager:nextTick(function() self:syncEverything() end)
     return true
 end
 
@@ -379,6 +501,7 @@ function WebDAVSync:doSync(opts)
                 chain_stats = chain_stats,
                 on_done = on_done,
                 focus_open_book = opts.focus_open_book,
+                auto_reload = opts.auto_reload,
             })
         end)
         return
@@ -417,8 +540,13 @@ function WebDAVSync:doSync(opts)
     -- book was just replaced; in "focus" mode (Refresh this book) also
     -- give explicit up-to-date feedback so the tap never looks ignored.
     local focus_open_book = opts.focus_open_book == true
+    -- auto_reload: swap a freshly downloaded copy of the open book in
+    -- without the "Reload now?" box. Set by the refresh button (via the
+    -- focus mode) and by the sync-everything chain — in both cases the
+    -- tap already promised the swap.
+    local auto_reload = opts.auto_reload == true or focus_open_book
     local function sync_completed(stats)
-        if self:offerReloadIfUpdated(stats, local_folder, focus_open_book) then return end
+        if self:offerReloadIfUpdated(stats, local_folder, auto_reload) then return end
         if not focus_open_book then return end
         if not two_way then
             UIManager:show(InfoMessage:new{ text = _("Two-way book sync is off, so updates to files that already exist on this device cannot be detected. Turn it on in the WebDAV Sync menu.") })
@@ -488,6 +616,56 @@ function WebDAVSync:maybeRunBookAutoSync(opts)
         silent_mode = opts.silent_mode,
         chain_stats = opts.chain_stats,
         on_done = opts.on_done,
+    })
+end
+
+--- Manual "sync everything": the full chain — progress first, then books
+--- — mirroring the wake/startup chain (same phase order, same single
+--- combined summary). Differences, all deliberate: the summary always
+--- shows (a manual tap deserves feedback; the auto chain only reports
+--- failures), and the books phase runs with auto_reload so a newer copy
+--- of the book being read is swapped in at the current position without
+--- asking — the icon tap already said yes. Progress runs first: it
+--- pushes the CURRENT position before any book swap can happen, and by
+--- the time the books phase can fire the reload, no progress walk is
+--- touching the .sdr sidecars any more.
+function WebDAVSync:syncEverything()
+    settings.mark_auto_run()
+    logger.info("webdav_autosync: trigger=manual_all")
+    local server_url = settings.get("server_url", "")
+    local local_folder = settings.get("download_folder", "")
+    if type(server_url) ~= "string" then server_url = "" end
+    if type(local_folder) ~= "string" then local_folder = "" end
+    server_url = server_url:gsub("^%s+", ""):gsub("%s+$", "")
+    if server_url == "" or local_folder == "" then
+        UIManager:show(InfoMessage:new{
+            text = _("WebDAV server or download folder is not configured."),
+        })
+        return
+    end
+    local NetworkMgr = require("ui/network/manager")
+    -- The chain must put the radio back down only if it woke it: the
+    -- progress phase's manual pre-flight auto-enables WiFi on tap, and
+    -- the last phase (books) owns the teardown.
+    local wifi_was_off = NetworkMgr.isWifiOn and not NetworkMgr:isWifiOn()
+    local chain_stats = runner.make_empty_chain_stats()
+    self:doProgressSync({
+        manual = true,      -- wifi auto-consent + honest skip messages
+        silent_mode = true, -- no per-phase summaries
+        chain_stats = chain_stats,
+        on_done = function()
+            self:doSync({
+                silent_mode = true,
+                chain_stats = chain_stats,
+                auto_reload = true,
+                turn_off_wifi = wifi_was_off,
+                on_done = function()
+                    if chain_stats.books or chain_stats.progress then
+                        runner.show_chain_summary(chain_stats)
+                    end
+                end,
+            })
+        end,
     })
 end
 
@@ -580,7 +758,16 @@ function WebDAVSync:doProgressSync(opts)
             timeout = 2,
         })
         NetworkMgr:turnOnWifi(function()
-            self:doProgressSync({ manual = true, on_done = on_done })
+            -- Carry the full options through the radio round-trip:
+            -- dropping silent_mode/chain_stats here would make a chained
+            -- caller (sync-everything) sprout a stray per-phase summary
+            -- and orphan its accumulated stats.
+            self:doProgressSync({
+                manual = true,
+                on_done = on_done,
+                silent_mode = silent_mode,
+                chain_stats = chain_stats,
+            })
         end)
         return
     end

@@ -35,8 +35,15 @@ package.loaded["triggers"] = {}
 package.loaded["sync"] = {}
 package.loaded["webdav"] = {}
 package.loaded["luasettings"] = {}
-package.loaded["datastorage"] = {}
-package.loaded["util"] = { makePath = function() return true end }
+-- Real temp dir: addToMainMenu now self-installs the tab icon through
+-- util.makePath + io, so the stubs must actually move bytes (and the
+-- repo's webdav_sync.svg is the real source).
+local ICON_TMP = "/tmp/opencode/wd-autosync-test-icons"
+os.execute("rm -rf '" .. ICON_TMP .. "'")
+package.loaded["datastorage"] = { getDataDir = function() return ICON_TMP .. "/data" end }
+package.loaded["util"] = { makePath = function(p)
+    return os.execute("mkdir -p '" .. p .. "'") and true or false
+end }
 package.loaded["logger"] = { dbg = function() end, info = function() end,
                              warn = function() end, error = function() end }
 package.loaded["gettext"] = setmetatable({}, { __call = function(_, s) return s end })
@@ -53,17 +60,23 @@ end
 local READER_ORDER = "ui/elements/reader_menu_order"
 local FM_ORDER = "ui/elements/filemanager_menu_order"
 
--- Core-like fixture: array of ids, separators included, Storefront already
--- injected at slot 2 by its own hook.
+-- Core-like fixture: tools array with separators (Storefront injected at
+-- slot 2 by its own hook) plus the first-level icon row.
+local READER_BUTTONS = { "navi", "typeset", "setting", "tools", "search", "filemanager", "main" }
+local FM_BUTTONS = { "filemanager_settings", "setting", "tools", "search", "reader", "plus_menu", "main" }
+local function copy(t) local c = {} for i, v in ipairs(t) do c[i] = v end return c end
 local function fresh_orders(with_storefront)
-    local mk = function()
+    local mk = function(buttons)
         local t = { "read_timer", "calibre", "exporter", "statistics", "progress_sync",
                     "wallabag", "----------------------------", "more_tools" }
         if with_storefront then table.insert(t, 2, "Storefront") end
-        return { tools = t }
+        return {
+            tools = t,
+            ["KOMenu:menu_buttons"] = buttons,
+        }
     end
-    package.loaded[READER_ORDER] = mk()
-    package.loaded[FM_ORDER] = mk()
+    package.loaded[READER_ORDER] = mk(copy(READER_BUTTONS))
+    package.loaded[FM_ORDER] = mk(copy(FM_BUTTONS))
 end
 
 local function call_add()
@@ -115,5 +128,46 @@ package.loaded[READER_ORDER] = nil
 package.loaded[FM_ORDER] = { tools = "not-a-list" }
 ok, err = call_add()
 check("missing/malformed order: no crash", ok, tostring(err))
+
+-- 5: first-level icon tab — registered in the button row of BOTH menus,
+-- right after "tools", with the empty sub-order entry that keeps it alive
+-- through the MenuSorter cleanup (core's action-tab pattern).
+fresh_orders(true)
+ok, err, mi = call_add()
+check("tab registered", mi.webdav_sync_all ~= nil and mi.webdav_sync_all.text == "Sync everything")
+check("tab is an action tab (remember=false + callback)",
+    mi.webdav_sync_all and mi.webdav_sync_all.remember == false
+    and type(mi.webdav_sync_all.callback) == "function")
+check("tab icon self-installed", mi.webdav_sync_all and mi.webdav_sync_all.icon == "webdav_sync",
+    mi.webdav_sync_all and tostring(mi.webdav_sync_all.icon))
+local f = io.open(ICON_TMP .. "/data/icons/webdav_sync.svg", "rb")
+check("glyph copied to the user icons dir", f ~= nil)
+if f then f:close() end
+for _, key in ipairs({ READER_ORDER, FM_ORDER }) do
+    local buttons = package.loaded[key]["KOMenu:menu_buttons"]
+    local ti
+    for i = 1, #buttons do
+        if buttons[i] == "tools" then ti = i end
+    end
+    check(key .. ": tab right after tools",
+        ti ~= nil and buttons[ti + 1] == "webdav_sync_all", tostring(buttons[ti + 1]))
+    check(key .. ": tab inserted exactly once", count(buttons, "webdav_sync_all") == 1)
+    check(key .. ": empty sub-order entry present",
+        type(package.loaded[key].webdav_sync_all) == "table")
+end
+
+-- 6: idempotence of the tab across menu rebuilds.
+call_add()
+call_add()
+check("tab no duplicates after rebuilds",
+    count(package.loaded[READER_ORDER]["KOMenu:menu_buttons"], "webdav_sync_all") == 1)
+
+-- 7: no button row in the order module (user override gone weird) ->
+-- injection no-ops without crashing; the item's sorting_hint remains the
+-- documented fallback path.
+package.loaded[READER_ORDER] = { tools = { "read_timer" } }
+package.loaded[FM_ORDER] = { tools = { "read_timer" } }
+ok, err = call_add()
+check("missing button row: no crash", ok, tostring(err))
 
 os.exit(failures == 0 and 0 or 1)

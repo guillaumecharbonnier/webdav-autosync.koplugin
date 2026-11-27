@@ -16,7 +16,8 @@ Sync files from a WebDAV server to your device. Optional credentials, configurab
   - *Close-trigger sync cooldown* – minimum seconds between two consecutive close-trigger syncs of the *same* book. Closing a *different* book always runs regardless. Default 30 s, range 0–600 s. Set to 0 to disable.
   - *Wake settle delay* – wait window after wake before auto-sync runs; filters brief system wakes (RTC alarms, hall-sensor twitches, framework housekeeping) so they don't burn the cooldown. Default 15 s, range 0–60 s. Set to 0 for inline (pre-1.7.8 behavior).
 - **Manual sync** – Use **Sync books now** or **Sync reading progress now** from the menu at any time. Both actions are also exposed in the Dispatcher (`WebDAV sync books now`, `WebDAV sync reading progress now`), so you can bind them to a gesture, profile, or reader-top toolbar button. Manual entries bypass both the master and the per-event toggles.
-- **Update in place while reading** – With two-way sync enabled, a sync that replaces the book you currently have open ends with a "Reload now?" prompt: KOReader closes and reopens the file through its standard `ReaderUI:showReader` path, so you continue at the same page (the position is serialized on close and, with progress sync on, travels to the server too). Downloads that target the open book stage through `<file>.part` and rename into place, so the reader's live file handle never observes a half-written book. In the reader, the plugin menu additionally shows **Refresh this book from server**, which runs the check on demand and answers "already up to date" when nothing changed.
+- **Sync everything icon** – A first-level icon button (the top row of icons, right after the tools icon; in reader *and* file manager) runs the full chain with one tap: reading progress first, then books, one combined summary at the end. If the book you are reading changed on the server it is reloaded in place at your position, no questions asked — the tap already said yes. It also rides the Dispatcher as `WebDAV sync everything now`.
+- **Update in place while reading** – With two-way sync enabled, a background sync (wake/startup) that replaces the book you currently have open ends with a "Reload now?" prompt — a mid-read page flip you didn't ask for stays opt-in. Deliberate refreshes skip the prompt: **Refresh this book from server** (in the plugin menu while a book is open) and the **Sync everything** icon swap the new copy in directly. Either way KOReader closes and reopens the file through its standard `ReaderUI:showReader` path, so you continue at the same page (the position is serialized on close and, with progress sync on, travels to the server too). Downloads that target the open book stage through `<file>.part` and rename into place, so the reader's live file handle never observes a half-written book. **Refresh this book from server** answers "already up to date" when nothing changed.
 - **Two-way book sync (optional)** – When enabled, book sync also uploads new or changed local files back to the server. Affects book sync only — reading-progress sync is always bidirectional. Uses a small state cache to detect what changed since the last sync, so re-runs only transfer files that actually moved. Conflicts (a file changed on both sides) surface as a per-file dialog as soon as they're detected, regardless of which trigger is running. Deletions are never propagated.
 - **Reading-progress sync** – When the relevant per-event toggles are on, the plugin keeps each book's `.sdr` sidecar (last reading position, bookmarks, highlights, custom metadata, custom cover) in sync across devices via the same WebDAV server. Requires KOReader's *Document → Metadata folder* to be set to *Book folder* (the default), since only that mode places sidecars next to books.
 - **Live library refresh** – After a sync writes files locally, the file browser, history, and collections views redraw automatically. New books appear and reading-progress badges (percent finished, status) update without needing to navigate away and back. Works for both book sync and reading-progress sync.
@@ -63,7 +64,7 @@ flowchart TD
 
 1. Download or clone this repo so the plugin folder is named `webdav-autosync.koplugin`.
 2. Copy the whole `webdav-autosync.koplugin` folder into your KOReader plugins directory (e.g. `koreader/plugins/`).
-3. Restart KOReader; the plugin appears in the main menu as **WebDAV Sync**.
+3. Restart KOReader; the plugin appears in the Tools menu as **WebDAV Sync**, plus a **Sync everything** icon button in the top icon row (after the tools icon). The icon's glyph is self-installed on first start into `koreader/icons/webdav_sync.svg` (KOReader's user-icon directory, which it searches before its built-in set).
 
 ## Usage
 
@@ -78,9 +79,10 @@ flowchart TD
    - Toggle the events you want: **Sync books on startup**, **Sync books on wake**, **Sync reading progress on startup**, **Sync reading progress on wake**, **Sync reading progress on book close**. Each is independent; e.g. you can have only "on book close" on if you don't want library-wide reconciles.
    - **Auto sync cooldown** – minimum gap between auto-triggered full reconciles, i.e. wake / startup (default 300 s, 0 disables). Manual syncs always run regardless.
    - **Close-trigger sync cooldown** – minimum gap between two consecutive close-trigger syncs of the same book (default 30 s, 0 disables). Closing a *different* book always runs regardless.
-8. **Sync books now** – Run a full book-file sync manually (lists all files on the server, downloads matching ones into the chosen folder; with two-way on, also uploads local changes). While a book is open, the menu additionally shows **Refresh this book from server**: same sync, then a reload prompt if that book changed or an explicit "already up to date".
+8. **Sync books now** – Run a full book-file sync manually (lists all files on the server, downloads matching ones into the chosen folder; with two-way on, also uploads local changes). While a book is open, the menu additionally shows **Refresh this book from server**: same sync, and if that book changed it is reloaded in place at your position (no prompt — the tap asked for exactly that), or an explicit "already up to date".
 9. **Sync reading progress now** – Reconcile `.sdr` sidecars on demand without waiting for an event trigger.
-10. **Help** – Open an in-app reference of what each menu item does and how to set it up.
+10. **Sync everything** (top icon row) – Progress sync then book sync as one chain with a single combined summary; a newer copy of the open book is reloaded in place automatically. The radio is enabled/disabled around the chain with the same no-confirmation contract as the manual menu items.
+11. **Help** – Open an in-app reference of what each menu item does and how to set it up.
 
 Sync downloads **all files** under the server URL recursively; subfolders are recreated under the download folder.
 
@@ -114,7 +116,8 @@ If you suspect the wake trigger is being suppressed too aggressively, the releva
 ## Files
 
 - `_meta.lua` – Plugin manifest.
-- `main.lua` – Entry point, menu, settings, auto/manual sync, lifecycle event handlers, conflict dialog.
+- `main.lua` – Entry point, menu (incl. the first-level **Sync everything** icon tab), settings, auto/manual sync, lifecycle event handlers, conflict dialog.
+- `webdav_sync.svg` – First-level tab glyph, self-installed into KOReader's user icon directory on first start (Material "sync" icon, Apache 2.0).
 - `webdav.lua` – WebDAV client (PROPFIND, GET, PUT, MKCOL; Basic auth).
 - `sync.lua` – One-way book sync (`run_sync`), two-way book sync (`plan`), two-way progress sync (`plan_progress`), with shared `do_action` / `save_cache` and a single state cache.
 
