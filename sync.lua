@@ -26,6 +26,10 @@ local logger = require("logger")
 local util = require("util")
 local webdav = require("webdav")
 
+--- Seconds a failed action waits before its one silent retry (see
+--- do_action). Short because it runs inside the backgrounded flow: the
+--- reader is live during the wait, so a snappy retry beats a cautious one.
+local ACTION_RETRY_DELAY = 10
 
 --- File extensions KOReader supports (default when user leaves filter empty).
 local KOREADER_DEFAULT_EXTENSIONS = {
@@ -823,7 +827,7 @@ end
 --- "delete_remote", "delete_local". Updates the in-memory cache; caller
 --- flushes via save_cache when done with a batch. Returns true on success,
 --- or nil, error_message.
-local function do_action(p, kind, action)
+local function apply_action(p, kind, action)
     if kind == "delete_remote" then
         -- Deletion confirmed for a file gone locally: remove it on the server.
         logger.dbg("webdav_autosync: action=delete_remote rel=" .. action.rel)
@@ -892,6 +896,26 @@ local function do_action(p, kind, action)
         return true
     end
     return nil, "unknown action"
+end
+
+--- apply_action plus ONE silent retry for transient transport errors.
+--- Koofr throws wantread-style stalls on oversized transfers; those are
+--- blips, not per-file failures worth reporting. The retry waits
+--- ACTION_RETRY_DELAY secs (backgrounded: the flow's coroutine parks,
+--- the reader keeps running) and re-attempts — the plan/cache state is
+--- untouched by a failed action, so replay is safe. Outside a bg job
+--- coroutine bg.sleep returns false and we fail fast, exactly like the
+--- pre-1.9 blocking behavior.
+local function do_action(p, kind, action)
+    local ok, msg = apply_action(p, kind, action)
+    if ok or not webdav.is_transient(msg) then return ok, msg end
+    local ok_bg, bg = pcall(require, "bg")
+    if not ok_bg or not bg or not bg.sleep(ACTION_RETRY_DELAY) then
+        return ok, msg
+    end
+    logger.info("webdav_autosync: action retry rel=" .. tostring(action.rel)
+        .. " kind=" .. tostring(kind) .. " reason=transient err=" .. tostring(msg))
+    return apply_action(p, kind, action)
 end
 
 -- Writes only the `files` key; settings.lua writes only the timestamp keys

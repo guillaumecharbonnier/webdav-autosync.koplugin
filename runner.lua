@@ -5,18 +5,25 @@ Owns:
   * `run_planned(plan_fn, ctx, opts)` — the unified planned-sync runner.
     Replaces the bodies of runTwoWaySync, runProgressSync, and
     doProgressSyncForBook. plan_fn is one of sync.plan / sync.plan_progress
-    / sync.plan_progress_book.
+    / sync.plan_progress_book. Runs inside a bg.lua job coroutine
+    (main.lua's entries spawn the job and own the in-flight lock):
+    transient planning failures retry silently with backoff, dialogs
+    park the coroutine instead of nesting continuations into callbacks,
+    and deletions may be applied without a dialog when the user opted
+    into "Delete files automatically".
   * `run_one_way(ctx)` — wraps sync.run_sync (legacy download-only path).
-  * Conflict dialog chain (`resolve_conflicts_interactive`).
+  * Conflict / deletion dialog chains (`resolve_*_interactive`).
   * Per-runner stats accumulator (`init_stats_from_plan`) and the action
     loop (`run_action_loop`).
   * Chain stats helpers (`make_empty_chain_stats`, `chain_total_failed`,
     `merge_chain_stats`, `merge_plan_failure`).
-  * Summary popups (`show_summary`, `show_chain_summary`,
-    `describe_chain_section`).
+  * Summary popups (`show_summary`, `show_chain_summary`) and the
+    background-mode toasts (`toast_summary`): manual runs always end
+    with feedback — a compact auto-dismissing toast on success, the
+    full click-to-dismiss report when anything failed.
   * Library refresh broadcast (`notify_library_refresh`).
 
-Pure functions where possible; the few that touch UIManager do so directly
+Pure functions where possible; the few that touch UIManager do so
 without holding any plugin reference. The only KOReader globals required
 are UIManager + Event + InfoMessage + ButtonDialogTitle.
 --]]--
@@ -27,9 +34,33 @@ local ButtonDialogTitle = require("ui/widget/buttondialogtitle")
 local Event = require("ui/event")
 local logger = require("logger")
 local sync = require("sync")
-local triggers = require("triggers")
 local T = require("ffi/util").template
 local _ = require("gettext")
+
+-- The flows here run inside a bg.lua job coroutine (spawned by the
+-- entry points in main.lua): dialogs park the coroutine via bg.await
+-- instead of nesting continuations into button callbacks, transient
+-- plan failures sleep via bg.sleep, and every network call happens
+-- while the reader keeps running.
+local bg = require("bg")
+
+-- Defensive: offline harnesses that load runner without the network
+-- stack keep is_transient unavailable, which only disables the silent
+-- plan-retry loop (they drive run_planned directly anyway).
+local ok_webdav, webdav = pcall(require, "webdav")
+if not ok_webdav then webdav = nil end
+local is_transient = function(err)
+    return webdav ~= nil and webdav.is_transient ~= nil and webdav.is_transient(err) == true
+end
+local settings = require("settings")
+
+-- Silent backoffs between plan attempts when the failure is transient
+-- (wantread stall, 5xx blip): the sync retries by itself a few moments
+-- later and only reports after the last attempt fails.
+local PLAN_RETRY_DELAYS = { 20, 60 }
+
+-- Seconds an auto-dismissing toast stays up.
+local TOAST_TIMEOUT = 4
 
 -- ---------- per-runner stats ----------
 
@@ -163,7 +194,56 @@ local function describe_chain_section(section)
     return table.concat(parts, ", ")
 end
 
-local function show_chain_summary(stats)
+-- Did a run actually move anything? Drives the compact toast wording:
+-- "unchanged" alone (the common manual-refresh outcome) must NOT print
+-- a counts line — that's "Nothing to sync."
+local function has_activity(s)
+    if not s then return false end
+    if (s.downloaded or 0) > 0 or (s.uploaded or 0) > 0 then return true end
+    if (s.baselined or 0) > 0 or (s.conflicts_skipped or 0) > 0 then return true end
+    if (s.deleted_remote or 0) > 0 or (s.deleted_local or 0) > 0 then return true end
+    if (s.restored or 0) > 0 or (s.deferred_deletions or 0) > 0 then return true end
+    return false
+end
+
+-- Compact auto-dismissing one-liner for backgrounded manual runs. Only
+-- ever called for failure-free results (failures keep the full
+-- click-to-dismiss show_summary), so no failure vocabulary here.
+local function toast_summary(prefix, stats)
+    local text
+    if has_activity(stats) then
+        text = prefix .. " " .. describe_chain_section(stats)
+    else
+        text = prefix .. " " .. _("Nothing to sync.")
+    end
+    UIManager:show(InfoMessage:new{ text = text, timeout = TOAST_TIMEOUT })
+end
+
+local function show_chain_summary(stats, toast)
+    -- Successes in the backgrounded flows get a compact auto-dismissing
+    -- toast; anything with failures (and every auto-chain report) keeps
+    -- the full click-to-dismiss report.
+    if toast and chain_total_failed(stats) == 0 then
+        if not has_activity(stats.progress) and not has_activity(stats.books) then
+            UIManager:show(InfoMessage:new{
+                text = _("Sync done.") .. " " .. _("Nothing to sync."),
+                timeout = TOAST_TIMEOUT,
+            })
+            return
+        end
+        local sections = {}
+        if stats.progress then
+            table.insert(sections, _("Reading progress sync:") .. " " .. describe_chain_section(stats.progress))
+        end
+        if stats.books then
+            table.insert(sections, _("Book sync:") .. " " .. describe_chain_section(stats.books))
+        end
+        UIManager:show(InfoMessage:new{
+            text = _("Sync done.") .. "\n" .. table.concat(sections, "\n"),
+            timeout = TOAST_TIMEOUT,
+        })
+        return
+    end
     local lines = { _("Sync done.") }
     local has_section = false
     if stats.progress then
@@ -475,129 +555,131 @@ local function apply_deletion(plan_obj, entry, choice, stats)
     end
 end
 
--- Per-file review chain: one ButtonDialogTitle per deletion offering
--- Delete / Restore / Later. Calls on_done when the list is exhausted.
---
--- Dismissing a dialog (outside tap / Back key) counts as Later for the
--- current entry. ButtonDialog defaults dismissable=true and its onClose
--- only runs tap_close_callback and closes the widget — without routing
--- dismissal into the chain, on_done would never fire and the sync lock
--- would stay held. The `handled` flag makes "continuation runs exactly
--- once per dialog" an explicit invariant; button callbacks close the
--- dialog themselves (UIManager:close only dispatches CloseWidget, it does
--- NOT re-trigger tap_close_callback), while the dismiss path leaves the
--- closing to onClose.
-local function review_deletions_each(plan_obj, deletions, stats, on_done)
-    local idx = 1
-    local function next_one()
-        if idx > #deletions then on_done() return end
-        local entry = deletions[idx]
-        local dialog
-        local handled = false
-        local function pick(choice, dismissed)
-            if handled then return end
-            handled = true
-            if not dismissed then UIManager:close(dialog) end
-            idx = idx + 1
-            if choice == "later" then
-                stats.deferred_deletions = stats.deferred_deletions + 1
-                logger.dbg("webdav_autosync: deletion review rel=" .. entry.rel
-                    .. " choice=later" .. (dismissed and " reason=dismissed" or ""))
-            else
-                apply_deletion(plan_obj, entry, choice, stats)
-            end
-            next_one()
+-- Dialog ask-primitives: build a ButtonDialogTitle, show it, and PARK
+-- the flow coroutine (bg.await) until the user answers. Button taps
+-- close the dialog and wake the flow with the choice; dismissal
+-- (outside tap / Back key — ButtonDialog's tap_close_callback) wakes it
+-- with a "dismissed" tag the resolvers map onto Later/Skip. The old
+-- pre-1.9 machinery — per-choice continuation nesting and `handled`
+-- flags guarding "continuation runs exactly once" against the
+-- button+dismiss race — collapses into bg.await's single-fire done
+-- guard: the flow just continues after the ask returns.
+
+local function ask_deletions_batch(deletions)
+    local dialog
+    return bg.await(function(done)
+        local function choose(choice)
+            if choice ~= "dismissed" then UIManager:close(dialog) end
+            done(choice)
         end
+        dialog = ButtonDialogTitle:new{
+            title = build_deletions_title(deletions),
+            buttons = {
+                {{ text = _("Delete all"),  callback = function() choose("delete")  end }},
+                {{ text = _("Restore all"), callback = function() choose("restore") end }},
+                {{ text = _("Review each"), callback = function() choose("review")  end }},
+                {{ text = _("Later"),       callback = function() choose("later")   end }},
+            },
+            tap_close_callback = function() choose("dismissed") end,
+        }
+        deletion_dialog_body(dialog, deletions)
+        UIManager:show(dialog)
+    end)
+end
+
+local function ask_deletion_one(entry, idx, total)
+    local dialog
+    return bg.await(function(done)
         local header = entry.kind == "local_gone"
             and _("Deleted on device — propagate to server?")
             or _("Deleted on server — apply locally?")
+        local function pick(choice)
+            if choice ~= "dismissed" then UIManager:close(dialog) end
+            done(choice)
+        end
         dialog = ButtonDialogTitle:new{
-            title = T(_("%1 (%2 of %3)"), header, tostring(idx), tostring(#deletions))
+            title = T(_("%1 (%2 of %3)"), header, tostring(idx), tostring(total))
                 .. "\n" .. entry.rel,
             buttons = {
                 {{ text = _("Delete"),  callback = function() pick("delete")  end }},
                 {{ text = _("Restore"), callback = function() pick("restore") end }},
                 {{ text = _("Later"),   callback = function() pick("later")   end }},
             },
-            tap_close_callback = function() pick("later", true) end,
+            tap_close_callback = function() pick("dismissed") end,
         }
         UIManager:show(dialog)
-    end
-    next_one()
+    end)
 end
 
--- Batch deletion dialog. Surfaces one ButtonDialogTitle summarizing every
--- detected deletion, with Delete all / Restore all / Review each / Later.
--- Runs BEFORE conflict resolution; always surfaces (not gated by
--- silent_mode). Every exit path — including Later and dismissal (outside
--- tap / Back key, which routes to the Later path via tap_close_callback) —
--- calls on_done so the auto-chain orchestrator never stalls. The `handled`
--- flag guarantees the continuation runs exactly once; see
--- review_deletions_each for the dismissal/close mechanics.
+-- Batch deletion dialog + application, straight-line in the flow
+-- coroutine. Batch "delete"/"restore" propagate every entry; "review"
+-- asks per file (dismissal counts as Later for that entry only); batch
+-- Later — or dismissing the batch dialog — defers all N so the next
+-- qualifying sync re-asks. NOT gated by silent_mode: deletions always
+-- surface unless the user opted into auto-delete (see run_planned).
 local function resolve_deletions_interactive(plan_obj, deletions, stats, on_done)
-    local dialog
-    local handled = false
-    local function choose(choice, dismissed)
-        if handled then return end
-        handled = true
-        if not dismissed then UIManager:close(dialog) end
-        if choice == "delete" or choice == "restore" then
-            logger.info("webdav_autosync: deletion resolve choice="
-                .. (choice == "delete" and "delete_all" or "restore_all"))
-            for _, entry in ipairs(deletions) do
-                apply_deletion(plan_obj, entry, choice, stats)
-            end
-            on_done()
-        elseif choice == "review" then
-            logger.info("webdav_autosync: deletion resolve choice=review")
-            review_deletions_each(plan_obj, deletions, stats, on_done)
-        else -- later (button or dismissal)
-            logger.info("webdav_autosync: deletion resolve choice=later"
-                .. (dismissed and " reason=dismissed" or ""))
-            stats.deferred_deletions = stats.deferred_deletions + #deletions
-            on_done()
+    local choice = ask_deletions_batch(deletions)
+    if choice == "delete" or choice == "restore" then
+        logger.info("webdav_autosync: deletion resolve choice="
+            .. (choice == "delete" and "delete_all" or "restore_all"))
+        for _, entry in ipairs(deletions) do
+            apply_deletion(plan_obj, entry, choice, stats)
         end
+    elseif choice == "review" then
+        logger.info("webdav_autosync: deletion resolve choice=review")
+        for idx, entry in ipairs(deletions) do
+            local c = ask_deletion_one(entry, idx, #deletions)
+            if c == "later" or c == "dismissed" then
+                stats.deferred_deletions = stats.deferred_deletions + 1
+                logger.dbg("webdav_autosync: deletion review rel=" .. entry.rel
+                    .. " choice=later" .. (c == "dismissed" and " reason=dismissed" or ""))
+            else
+                apply_deletion(plan_obj, entry, c, stats)
+            end
+        end
+    else -- later (button) or dismissed (tap outside / Back)
+        logger.info("webdav_autosync: deletion resolve choice=later"
+            .. (choice == "dismissed" and " reason=dismissed" or ""))
+        stats.deferred_deletions = stats.deferred_deletions + #deletions
     end
-    dialog = ButtonDialogTitle:new{
-        title = build_deletions_title(deletions),
-        buttons = {
-            {{ text = _("Delete all"),  callback = function() choose("delete")  end }},
-            {{ text = _("Restore all"), callback = function() choose("restore") end }},
-            {{ text = _("Review each"), callback = function() choose("review")  end }},
-            {{ text = _("Later"),       callback = function() choose("later")   end }},
-        },
-        tap_close_callback = function() choose("later", true) end,
-    }
-    deletion_dialog_body(dialog, deletions)
-    UIManager:show(dialog)
+    on_done()
 end
 
 -- ---------- conflict dialog chain ----------
 
--- Dismissing a conflict dialog (outside tap / Back key) counts as Skip for
--- the current conflict — same contract as the deletion dialogs: every exit
--- path must continue the chain or a stray tap would leave the sync lock
--- held and stall a chained sync. See review_deletions_each for the
--- dismissal/close mechanics (handled flag, who closes the widget).
+local function ask_conflict(c)
+    local dialog
+    return bg.await(function(done)
+        local function pick(action)
+            if action ~= "dismissed" then UIManager:close(dialog) end
+            done(action)
+        end
+        dialog = ButtonDialogTitle:new{
+            title = T(_("Conflict on %1\nBoth local and remote changed since last sync."), c.rel),
+            buttons = {
+                {{ text = _("Keep local (upload)"),     callback = function() pick("upload")   end }},
+                {{ text = _("Keep remote (download)"),  callback = function() pick("download") end }},
+                {{ text = _("Skip"),                    callback = function() pick("skip")     end }},
+            },
+            tap_close_callback = function() pick("dismissed") end,
+        }
+        UIManager:show(dialog)
+    end)
+end
+
+-- Conflict prompts chain in the flow coroutine: one dialog per
+-- conflict, applied as answered. Dismissal counts as Skip (same
+-- contract as the deletion dialogs).
 local function resolve_conflicts_interactive(plan_obj, conflicts, stats, on_done, open_document_path)
-    local idx = 1
-    local function next_one()
-        if idx > #conflicts then on_done() return end
-        local c = conflicts[idx]
-        local dialog
-        local handled = false
-        local function pick(action, dismissed)
-            if handled then return end
-            handled = true
-            if not dismissed then UIManager:close(dialog) end
-            idx = idx + 1
-            logger.dbg("webdav_autosync: conflict resolution rel=" .. c.rel .. " choice=" .. action
-                .. (dismissed and " reason=dismissed" or ""))
-            if action == "skip" then
-                stats.conflicts_skipped = stats.conflicts_skipped + 1
-                next_one()
-                return
-            end
+    for _, c in ipairs(conflicts) do
+        local action = ask_conflict(c)
+        local dismissed = action == "dismissed"
+        if dismissed then action = "skip" end
+        logger.dbg("webdav_autosync: conflict resolution rel=" .. c.rel .. " choice=" .. action
+            .. (dismissed and " reason=dismissed" or ""))
+        if action == "skip" then
+            stats.conflicts_skipped = stats.conflicts_skipped + 1
+        else
             if action == "download" and open_document_path and c.local_path == open_document_path then
                 c.atomic = true
             end
@@ -615,20 +697,9 @@ local function resolve_conflicts_interactive(plan_obj, conflicts, stats, on_done
                 stats.failed = stats.failed + 1
                 table.insert(stats.failures, c.rel .. " (" .. tostring(msg) .. ")")
             end
-            next_one()
         end
-        dialog = ButtonDialogTitle:new{
-            title = T(_("Conflict on %1\nBoth local and remote changed since last sync."), c.rel),
-            buttons = {
-                {{ text = _("Keep local (upload)"),     callback = function() pick("upload")   end }},
-                {{ text = _("Keep remote (download)"),  callback = function() pick("download") end }},
-                {{ text = _("Skip"),                    callback = function() pick("skip")     end }},
-            },
-            tap_close_callback = function() pick("skip", true) end,
-        }
-        UIManager:show(dialog)
     end
-    next_one()
+    on_done()
 end
 
 -- ---------- wifi teardown helper ----------
@@ -641,19 +712,32 @@ end
 
 -- ---------- one-way runner ----------
 
+-- Lock ownership lives at the main.lua entries (acquired before the
+-- bg job starts, released by the job's on_finish), never here: the
+-- in-flight guard must cover the WiFi round-trip too, which happens
+-- before the runner is even reached.
+
 local function run_one_way(ctx)
-    triggers.acquire_sync_lock()
     local silent_mode = ctx.silent_mode == true
     local chain_stats = ctx.chain_stats
     local syncing_msg
     if not silent_mode then
-        syncing_msg = InfoMessage:new{ text = _("Syncing…") }
+        -- Auto-dismissing "started" toast — the old modal InfoMessage +
+        -- forceRePaint was the freeze the background engine removes.
+        syncing_msg = InfoMessage:new{ text = _("Syncing…"), timeout = 2 }
         UIManager:show(syncing_msg)
-        UIManager:forceRePaint()
     end
-    local downloaded, skipped, failed, err, downloaded_rels = sync.run_sync(
-            ctx.server_url, ctx.username, ctx.password,
-            ctx.local_folder, nil, ctx.file_extensions)
+    local downloaded, skipped, failed, err, downloaded_rels
+    for attempt = 0, #PLAN_RETRY_DELAYS do
+        downloaded, skipped, failed, err, downloaded_rels = sync.run_sync(
+                ctx.server_url, ctx.username, ctx.password,
+                ctx.local_folder, nil, ctx.file_extensions)
+        if not err or not is_transient(err) then break end
+        if not bg.sleep(PLAN_RETRY_DELAYS[attempt + 1]) then break end
+        logger.info(string.format(
+            "webdav_autosync: book sync one-way plan transient err=%s attempt=%d — retrying silently",
+            tostring(err), attempt + 1))
+    end
     if syncing_msg then UIManager:close(syncing_msg) end
     logger.info(string.format(
         "webdav_autosync: book sync done mode=one_way downloaded=%d skipped=%d failed=%d",
@@ -671,6 +755,12 @@ local function run_one_way(ctx)
             failures = failures,
             downloaded_rels = downloaded_rels,
         }, "books")
+    elseif ctx.toast and not err and failed == 0 then
+        toast_summary(_("Sync done."), {
+            downloaded = downloaded, uploaded = 0, unchanged = skipped, baselined = 0,
+            conflicts_skipped = 0, failed = 0, failures = {},
+            deleted_remote = 0, deleted_local = 0, restored = 0, deferred_deletions = 0,
+        })
     elseif (not silent_mode) or failed > 0 or err then
         local parts = {}
         table.insert(parts, T(_("Downloaded %1 file(s)."), tostring(downloaded)))
@@ -694,7 +784,6 @@ local function run_one_way(ctx)
         end
     end
     turn_off_wifi_if_requested(ctx)
-    triggers.release_sync_lock()
     if ctx.on_done then ctx.on_done() end
 end
 
@@ -711,19 +800,30 @@ local function run_planned(plan_fn, ctx, opts)
     local plan_failure_prefix = opts.plan_failure_prefix or _("Sync failed: %1")
     local on_action_failure = opts.on_action_failure
     local on_done = opts.on_done
-
-    triggers.acquire_sync_lock()
+    local toast = opts.toast == true
 
     local syncing_msg
     if not silent_mode then
-        syncing_msg = InfoMessage:new{ text = syncing_text }
+        syncing_msg = InfoMessage:new{ text = syncing_text, timeout = 2 }
         UIManager:show(syncing_msg)
-        UIManager:forceRePaint()
     end
 
-    local plan_obj, err = plan_fn(ctx)
+    -- Planning is where oversized syncs used to die with wantread on
+    -- strict servers. Transient failures retry silently in the
+    -- background (the reader keeps running through the backoff sleep);
+    -- only the last attempt's failure surfaces.
+    local plan_obj, err
+    for attempt = 0, #PLAN_RETRY_DELAYS do
+        plan_obj, err = plan_fn(ctx)
+        if plan_obj or not is_transient(err) then break end
+        if not bg.sleep(PLAN_RETRY_DELAYS[attempt + 1]) then break end
+        logger.info(string.format(
+            "webdav_autosync: %s plan transient err=%s attempt=%d — retrying silently",
+            plan_failure_label, tostring(err), attempt + 1))
+    end
+    if syncing_msg then UIManager:close(syncing_msg) end
+
     if not plan_obj then
-        if syncing_msg then UIManager:close(syncing_msg) end
         logger.warn(string.format(
             "webdav_autosync: %s plan failed: %s", plan_failure_label, tostring(err)))
         if chain_stats then
@@ -734,7 +834,6 @@ local function run_planned(plan_fn, ctx, opts)
             })
         end
         turn_off_wifi_if_requested(ctx)
-        triggers.release_sync_lock()
         if on_done then on_done() end
         return
     end
@@ -742,7 +841,11 @@ local function run_planned(plan_fn, ctx, opts)
     local stats = init_stats_from_plan(plan_obj)
     run_action_loop(plan_obj, stats, on_action_failure, opts.open_document_path)
 
-    if syncing_msg then UIManager:close(syncing_msg) end
+    -- Flush the cache BEFORE possibly parking for hours on the deletion
+    -- / conflict dialogs: rows for actions that already ran must
+    -- survive a reboot while the dialogs are still open, or the next
+    -- sync would replay (or worse: re-download) completed transfers.
+    sync.save_cache(plan_obj)
 
     local conflicts = plan_obj.actions.conflicts
     local function finish()
@@ -751,7 +854,7 @@ local function run_planned(plan_fn, ctx, opts)
         if opts.log_done then opts.log_done(stats) end
         -- Caller hook (e.g. "the book you are reading was just updated →
         -- offer reload"). pcall-guarded: a bug in the callback must never
-        -- strand the sync lock.
+        -- strand the sync flow.
         if opts.on_completed then
             local ok_cb, cb_err = pcall(opts.on_completed, stats)
             if not ok_cb then
@@ -760,11 +863,15 @@ local function run_planned(plan_fn, ctx, opts)
         end
         if chain_stats then
             merge_chain_stats(chain_stats, stats, chain_section)
+        elseif toast and stats.failed == 0 then
+            -- Backgrounded manual run: small auto-dismissing toast.
+            -- Failures deliberately keep the full click-to-dismiss
+            -- summary — they need an answer (the tap).
+            toast_summary(summary_prefix, stats)
         elseif (not silent_mode) or stats.failed > 0 then
             show_summary(summary_prefix, stats)
         end
         turn_off_wifi_if_requested(ctx)
-        triggers.release_sync_lock()
         if on_done then on_done() end
     end
 
@@ -797,6 +904,20 @@ local function run_planned(plan_fn, ctx, opts)
     logger.info(string.format(
         "webdav_autosync: deletions detected local_gone=%d remote_gone=%d",
         local_gone, remote_gone))
+
+    -- Auto-delete opt-out: apply "delete" to every entry without the
+    -- dialog. Safety nets stay in front of this line: the empty-index
+    -- mount-failure guards (sync.lua) and the open-document filter just
+    -- above.
+    if settings.get("deletions_auto", false) then
+        logger.info(string.format(
+            "webdav_autosync: deletion resolve choice=auto-delete count=%d", #deletions))
+        for _, entry in ipairs(deletions) do
+            apply_deletion(plan_obj, entry, "delete", stats)
+        end
+        do_conflicts()
+        return
+    end
     resolve_deletions_interactive(plan_obj, deletions, stats, do_conflicts)
 end
 
@@ -817,4 +938,6 @@ return {
     open_document_rel = open_document_rel,
     abspath = abspath,
     turn_off_wifi_if_requested = turn_off_wifi_if_requested,
+    toast_summary = toast_summary,
+    is_transient = is_transient,
 }

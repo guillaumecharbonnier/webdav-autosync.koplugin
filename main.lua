@@ -17,6 +17,7 @@ local settings = require("settings")
 local triggers = require("triggers")
 local runner = require("runner")
 local sync = require("sync")
+local bg = require("bg")
 local ui = require("ui")
 local util = require("util")
 local T = require("ffi/util").template
@@ -265,6 +266,16 @@ function WebDAVSync:addToMainMenu(menu_items)
                 help_text = _("Affects book sync only. Off: download-only. On: also upload local additions and changes; conflicts (a file changed on both sides) prompt per file."),
             },
             {
+                text = _("Delete files automatically"),
+                checked_func = function()
+                    return G_reader_settings:isTrue("webdav_autosync_deletions_auto")
+                end,
+                callback = function()
+                    G_reader_settings:flipNilOrFalse("webdav_autosync_deletions_auto")
+                end,
+                help_text = _("Affects deletion propagation (files deleted on one side since the last sync). Off (default): a dialog asks Delete / Restore / Later. On: deletions are applied without asking — files gone on the device are removed from the server, files gone on the server are removed locally. The safety nets stay in force: a mass deletion caused by an unmounted folder or an unreachable server is never propagated, and the book you are reading is never touched."),
+            },
+            {
                 text = _("Auto sync triggers"),
                 sub_item_table = {
                     {
@@ -459,6 +470,43 @@ function WebDAVSync:offerReloadIfUpdated(stats, local_folder, auto_reload)
     return false
 end
 
+-- Shared scaffolding for the three sync entries (books / progress /
+-- close-scoped). Every entry point hands its whole flow to bg.spawn so
+-- it runs as a backgrounded coroutine: the tap returns immediately,
+-- the reader keeps working, WiFi enable and dialogs park the coroutine
+-- instead of blocking or re-entering through callbacks.
+--
+-- Guarantees:
+--   * on_done fires exactly once — normal completion, early return, or
+--     a crashed job (a crash must never stall a chained caller).
+--   * the in-flight lock is acquired before the job starts (covering
+--     the WiFi round-trip, which is where double-taps used to slip in)
+--     and released by the job's finish. Chained callers that already
+--     hold the lock pass hold_lock = true and neither check nor touch
+--     it; the chain owner acquires once and releases on chain end.
+local function start_job(name, manual, opts, make_body)
+    local done_called = false
+    local function done()
+        if done_called then return end
+        done_called = true
+        if opts.on_done then opts.on_done() end
+    end
+    local owns = opts.hold_lock ~= true
+    if owns then triggers.acquire_sync_lock() end
+    local started = bg.spawn(name, make_body(done), {
+        manual = manual,
+        on_finish = function(err)
+            if owns then triggers.release_sync_lock() end
+            if err then done() end
+        end,
+    })
+    if not started then
+        logger.dbg("webdav_autosync: " .. name .. " skip reason=job-busy")
+        if owns then triggers.release_sync_lock() end
+        done()
+    end
+end
+
 function WebDAVSync:doSync(opts)
     opts = opts or {}
     local is_auto = opts.is_auto
@@ -467,43 +515,15 @@ function WebDAVSync:doSync(opts)
     local chain_stats = opts.chain_stats
     local on_done = opts.on_done
 
-    if triggers.check_in_flight("book sync", not is_auto) then
+    if opts.hold_lock ~= true and triggers.check_in_flight("book sync", not is_auto) then
         if on_done then on_done() end
         return
     end
 
     local NetworkMgr = require("ui/network/manager")
-    if NetworkMgr.isWifiOn and not NetworkMgr:isWifiOn() then
-        if is_auto then
-            logger.dbg("webdav_autosync: book sync skip reason=offline (auto)")
-            if on_done then on_done() end
-            return
-        end
-        -- Auto-accept: tapping "Sync books now" / "Refresh this book" /
-        -- a bound gesture IS the WiFi consent; the confirm box was pure
-        -- tap-tax on an intentional action. Auto triggers never reach
-        -- here (they skip offline above), so the radio still never
-        -- wakes in a pocket. turn_off_wifi=true puts the radio back
-        -- down when the sync ends, exactly as before.
-        UIManager:show(InfoMessage:new{
-            text = _("Turning on WiFi…"),
-            timeout = 2,
-        })
-        NetworkMgr:turnOnWifi(function()
-            -- Carry EVERYTHING through the radio round-trip: dropping
-            -- focus_open_book here once silently turned "Refresh this
-            -- book" into a plain full sync (no auto-reload, no
-            -- up-to-date feedback).
-            self:doSync({
-                is_auto = is_auto,
-                turn_off_wifi = true,
-                silent_mode = silent_mode,
-                chain_stats = chain_stats,
-                on_done = on_done,
-                focus_open_book = opts.focus_open_book,
-                auto_reload = opts.auto_reload,
-            })
-        end)
+    if is_auto and NetworkMgr.isWifiOn and not NetworkMgr:isWifiOn() then
+        logger.dbg("webdav_autosync: book sync skip reason=offline (auto)")
+        if on_done then on_done() end
         return
     end
 
@@ -545,6 +565,10 @@ function WebDAVSync:doSync(opts)
     -- focus mode) and by the sync-everything chain — in both cases the
     -- tap already promised the swap.
     local auto_reload = opts.auto_reload == true or focus_open_book
+    -- Manual standalone runs end with a compact toast; focus mode has
+    -- its own dedicated feedback, chains have the combined summary,
+    -- auto runs stay silent-on-success.
+    local toast = not is_auto and not silent_mode and not chain_stats and not focus_open_book
     local function sync_completed(stats)
         if self:offerReloadIfUpdated(stats, local_folder, auto_reload) then return end
         if not focus_open_book then return end
@@ -553,7 +577,7 @@ function WebDAVSync:doSync(opts)
         elseif self.ui.document and not runner.open_document_rel(local_folder, self.ui.document.file) then
             UIManager:show(InfoMessage:new{ text = _("This book is not inside the synced download folder, so there is nothing on the server to refresh it from.") })
         else
-            UIManager:show(InfoMessage:new{ text = _("This book is already up to date.") })
+            UIManager:show(InfoMessage:new{ text = _("This book is already up to date."), timeout = 3 })
         end
     end
     local ctx = {
@@ -566,37 +590,62 @@ function WebDAVSync:doSync(opts)
         turn_off_wifi = turn_off_wifi,
         silent_mode = silent_mode,
         chain_stats = chain_stats,
-        on_done = on_done,
         on_completed = sync_completed,
+        toast = toast,
     }
-    if two_way then
-        logger.info("webdav_autosync: book sync start mode=two_way is_auto=" .. tostring(is_auto == true))
-        runner.run_planned(
-            function(c) return sync.plan(c.server_url, c.username, c.password,
-                    c.local_folder, c.file_extensions) end,
-            ctx,
-            {
-                silent_mode = silent_mode,
-                chain_stats = chain_stats,
-                chain_section = "books",
-                syncing_text = _("Syncing…"),
-                summary_prefix = _("Sync done."),
-                plan_failure_label = _("book sync"),
-                plan_failure_prefix = _("Sync failed: %1"),
-                open_document_path = open_document_path,
-                on_completed = sync_completed,
-                on_done = on_done,
-                log_done = function(stats)
-                    logger.info(string.format(
-                        "webdav_autosync: book sync done mode=two_way downloaded=%d uploaded=%d unchanged=%d baselined=%d conflicts_skipped=%d failed=%d",
-                        stats.downloaded, stats.uploaded, stats.unchanged, stats.baselined,
-                        stats.conflicts_skipped, stats.failed))
-                end,
-            })
-    else
-        logger.info("webdav_autosync: book sync start mode=one_way is_auto=" .. tostring(is_auto == true))
-        runner.run_one_way(ctx)
-    end
+
+    start_job("book sync", not is_auto, opts, function(done)
+        ctx.on_done = done
+        return function()
+            if NetworkMgr.isWifiOn and not NetworkMgr:isWifiOn() then
+                -- Auto-accept: tapping "Sync books now" / "Refresh this
+                -- book" / a bound gesture IS the WiFi consent; the
+                -- confirm box was pure tap-tax on an intentional
+                -- action. Auto triggers never reach here (they skip
+                -- offline before the job starts), so the radio still
+                -- never wakes in a pocket. The park replaces the old
+                -- turnOnWifi callback + re-entrant doSync call — and
+                -- carries the whole flow through the radio round-trip
+                -- for free (once a dropped focus_open_book silently
+                -- turned "Refresh this book" into a plain full sync).
+                UIManager:show(InfoMessage:new{
+                    text = _("Turning on WiFi…"),
+                    timeout = 2,
+                })
+                bg.await(function(wifi_done) NetworkMgr:turnOnWifi(wifi_done) end)
+                ctx.turn_off_wifi = true
+            end
+            if two_way then
+                logger.info("webdav_autosync: book sync start mode=two_way is_auto=" .. tostring(is_auto == true))
+                runner.run_planned(
+                    function(c) return sync.plan(c.server_url, c.username, c.password,
+                            c.local_folder, c.file_extensions) end,
+                    ctx,
+                    {
+                        silent_mode = silent_mode,
+                        chain_stats = chain_stats,
+                        chain_section = "books",
+                        syncing_text = _("Syncing…"),
+                        summary_prefix = _("Sync done."),
+                        plan_failure_label = _("book sync"),
+                        plan_failure_prefix = _("Sync failed: %1"),
+                        open_document_path = open_document_path,
+                        on_completed = sync_completed,
+                        on_done = done,
+                        toast = toast,
+                        log_done = function(stats)
+                            logger.info(string.format(
+                                "webdav_autosync: book sync done mode=two_way downloaded=%d uploaded=%d unchanged=%d baselined=%d conflicts_skipped=%d failed=%d",
+                                stats.downloaded, stats.uploaded, stats.unchanged, stats.baselined,
+                                stats.conflicts_skipped, stats.failed))
+                        end,
+                    })
+            else
+                logger.info("webdav_autosync: book sync start mode=one_way is_auto=" .. tostring(is_auto == true))
+                runner.run_one_way(ctx)
+            end
+        end
+    end)
 end
 
 function WebDAVSync:maybeRunBookAutoSync(opts)
@@ -615,6 +664,7 @@ function WebDAVSync:maybeRunBookAutoSync(opts)
         is_auto = true,
         silent_mode = opts.silent_mode,
         chain_stats = opts.chain_stats,
+        hold_lock = opts.hold_lock,
         on_done = opts.on_done,
     })
 end
@@ -649,21 +699,35 @@ function WebDAVSync:syncEverything()
     -- the last phase (books) owns the teardown.
     local wifi_was_off = NetworkMgr.isWifiOn and not NetworkMgr:isWifiOn()
     local chain_stats = runner.make_empty_chain_stats()
+    -- The chain owns ONE in-flight lock across both phases (acquired
+    -- here, released at chain end): phases pass hold_lock so they
+    -- neither re-check nor touch it, and a tap landing mid-chain sees
+    -- "already in progress" instead of starting a parallel sync.
+    triggers.acquire_sync_lock()
+    local chain_finished = false
+    local function finish_chain()
+        if chain_finished then return end
+        chain_finished = true
+        triggers.release_sync_lock()
+        if chain_stats.books or chain_stats.progress then
+            -- Manual chain: always report. Success = compact toast,
+            -- any failure = full click-to-dismiss report.
+            runner.show_chain_summary(chain_stats, true)
+        end
+    end
     self:doProgressSync({
         manual = true,      -- wifi auto-consent + honest skip messages
         silent_mode = true, -- no per-phase summaries
         chain_stats = chain_stats,
+        hold_lock = true,
         on_done = function()
             self:doSync({
                 silent_mode = true,
                 chain_stats = chain_stats,
                 auto_reload = true,
                 turn_off_wifi = wifi_was_off,
-                on_done = function()
-                    if chain_stats.books or chain_stats.progress then
-                        runner.show_chain_summary(chain_stats)
-                    end
-                end,
+                hold_lock = true,
+                on_done = finish_chain,
             })
         end,
     })
@@ -677,7 +741,9 @@ function WebDAVSync:doProgressSync(opts)
     local chain_stats = opts.chain_stats
     local function done() if on_done then on_done() end end
 
-    if triggers.check_in_flight("progress sync", manual) then return done() end
+    if opts.hold_lock ~= true and triggers.check_in_flight("progress sync", manual) then
+        return done()
+    end
 
     local server_url = settings.get("server_url", "")
     local local_folder = settings.get("download_folder", "")
@@ -707,72 +773,60 @@ function WebDAVSync:doProgressSync(opts)
 
     local open_document_path = (self.ui and self.ui.document and self.ui.document.file) or nil
     local NetworkMgr = require("ui/network/manager")
-    local function dispatch()
-        local username = settings.get("username", "")
-        local password = settings.get("password", "")
-        logger.info("webdav_autosync: progress sync start")
-        local ctx = {
-            server_url = server_url,
-            username = username,
-            password = password,
-            local_folder = local_folder,
-        }
-        runner.run_planned(
-            function(c) return sync.plan_progress(c.server_url, c.username, c.password, c.local_folder) end,
-            ctx,
-            {
-                silent_mode = silent_mode,
-                chain_stats = chain_stats,
-                chain_section = "progress",
-                syncing_text = _("Syncing reading progress…"),
-                summary_prefix = _("Reading progress synced."),
-                plan_failure_label = _("progress sync"),
-                plan_failure_prefix = _("Progress sync failed: %1"),
-                open_document_path = open_document_path,
-                on_done = on_done,
-                log_done = function(stats)
-                    logger.info(string.format(
-                        "webdav_autosync: progress sync done downloaded=%d uploaded=%d unchanged=%d baselined=%d conflicts_skipped=%d failed=%d",
-                        stats.downloaded, stats.uploaded, stats.unchanged, stats.baselined,
-                        stats.conflicts_skipped, stats.failed))
-                end,
-            })
+    if not manual and NetworkMgr.isOnline and not NetworkMgr:isOnline() then
+        logger.dbg("webdav_autosync: progress sync skip reason=offline (auto)")
+        return done()
     end
 
-    if not manual then
-        if NetworkMgr.isOnline and not NetworkMgr:isOnline() then
-            logger.dbg("webdav_autosync: progress sync skip reason=offline (auto)")
-            return done()
+    -- Manual standalone progress sync ends with a compact toast;
+    -- chained phases stay silent (combined summary at chain end).
+    local toast = manual and not chain_stats
+    start_job("progress sync", manual, opts, function(job_done)
+        return function()
+            if manual and NetworkMgr.isWifiOn and not NetworkMgr:isWifiOn() then
+                -- Auto-accept, same contract as the book sync pre-flight:
+                -- the manual tap is the consent. The park replaces the
+                -- old turnOnWifi callback + re-entrant doProgressSync
+                -- call — a chained caller's silent_mode/chain_stats can
+                -- no longer be dropped across the radio round-trip.
+                UIManager:show(InfoMessage:new{
+                    text = _("Turning on WiFi…"),
+                    timeout = 2,
+                })
+                bg.await(function(wifi_done) NetworkMgr:turnOnWifi(wifi_done) end)
+            end
+            local username = settings.get("username", "")
+            local password = settings.get("password", "")
+            logger.info("webdav_autosync: progress sync start")
+            local ctx = {
+                server_url = server_url,
+                username = username,
+                password = password,
+                local_folder = local_folder,
+            }
+            runner.run_planned(
+                function(c) return sync.plan_progress(c.server_url, c.username, c.password, c.local_folder) end,
+                ctx,
+                {
+                    silent_mode = silent_mode,
+                    chain_stats = chain_stats,
+                    chain_section = "progress",
+                    syncing_text = _("Syncing reading progress…"),
+                    summary_prefix = _("Reading progress synced."),
+                    plan_failure_label = _("progress sync"),
+                    plan_failure_prefix = _("Progress sync failed: %1"),
+                    open_document_path = open_document_path,
+                    on_done = job_done,
+                    toast = toast,
+                    log_done = function(stats)
+                        logger.info(string.format(
+                            "webdav_autosync: progress sync done downloaded=%d uploaded=%d unchanged=%d baselined=%d conflicts_skipped=%d failed=%d",
+                            stats.downloaded, stats.uploaded, stats.unchanged, stats.baselined,
+                            stats.conflicts_skipped, stats.failed))
+                    end,
+                })
         end
-        return dispatch()
-    end
-
-    if NetworkMgr.isWifiOn and not NetworkMgr:isWifiOn() then
-        -- Auto-accept, same contract as the book sync pre-flight above:
-        -- the manual tap is the consent, WiFi comes back down after via
-        -- the sync's own teardown. (The old box's cancel_callback only
-        -- existed to release the in-flight lock on "no" — no box, no
-        -- "no", lock lifecycle unchanged.)
-        UIManager:show(InfoMessage:new{
-            text = _("Turning on WiFi…"),
-            timeout = 2,
-        })
-        NetworkMgr:turnOnWifi(function()
-            -- Carry the full options through the radio round-trip:
-            -- dropping silent_mode/chain_stats here would make a chained
-            -- caller (sync-everything) sprout a stray per-phase summary
-            -- and orphan its accumulated stats.
-            self:doProgressSync({
-                manual = true,
-                on_done = on_done,
-                silent_mode = silent_mode,
-                chain_stats = chain_stats,
-            })
-        end)
-        return
-    end
-
-    dispatch()
+    end)
 end
 
 function WebDAVSync:doProgressSyncForBook(book_rel)
@@ -800,38 +854,41 @@ function WebDAVSync:doProgressSyncForBook(book_rel)
         return
     end
 
-    local username = settings.get("username", "")
-    local password = settings.get("password", "")
     logger.info("webdav_autosync: close-trigger sync start book=" .. tostring(book_rel))
-
-    local ctx = {
-        server_url = server_url,
-        username = username,
-        password = password,
-        local_folder = local_folder,
-        book_rel = book_rel,
-    }
-    runner.run_planned(
-        function(c) return sync.plan_progress_book(c.server_url, c.username, c.password,
-                c.local_folder, c.book_rel) end,
-        ctx,
-        {
-            silent_mode = true,
-            syncing_text = _("Syncing reading progress…"),
-            summary_prefix = _("Reading progress synced."),
-            plan_failure_label = _("progress sync"),
-            plan_failure_prefix = _("Progress sync failed: %1"),
-            on_action_failure = function(kind, rel, msg)
-                logger.warn("webdav_autosync: close-trigger " .. kind .. " failed rel=" .. rel .. " err=" .. tostring(msg))
-            end,
-            log_done = function(stats)
-                logger.info(string.format(
-                    "webdav_autosync: close-trigger sync done book=%s downloaded=%d uploaded=%d unchanged=%d baselined=%d conflicts_skipped=%d failed=%d",
-                    tostring(book_rel), stats.downloaded, stats.uploaded,
-                    stats.unchanged, stats.baselined,
-                    stats.conflicts_skipped, stats.failed))
-            end,
-        })
+    start_job("close-trigger sync", false, {}, function()
+        return function()
+            local username = settings.get("username", "")
+            local password = settings.get("password", "")
+            local ctx = {
+                server_url = server_url,
+                username = username,
+                password = password,
+                local_folder = local_folder,
+                book_rel = book_rel,
+            }
+            runner.run_planned(
+                function(c) return sync.plan_progress_book(c.server_url, c.username, c.password,
+                        c.local_folder, c.book_rel) end,
+                ctx,
+                {
+                    silent_mode = true,
+                    syncing_text = _("Syncing reading progress…"),
+                    summary_prefix = _("Reading progress synced."),
+                    plan_failure_label = _("progress sync"),
+                    plan_failure_prefix = _("Progress sync failed: %1"),
+                    on_action_failure = function(kind, rel, msg)
+                        logger.warn("webdav_autosync: close-trigger " .. kind .. " failed rel=" .. rel .. " err=" .. tostring(msg))
+                    end,
+                    log_done = function(stats)
+                        logger.info(string.format(
+                            "webdav_autosync: close-trigger sync done book=%s downloaded=%d uploaded=%d unchanged=%d baselined=%d conflicts_skipped=%d failed=%d",
+                            tostring(book_rel), stats.downloaded, stats.uploaded,
+                            stats.unchanged, stats.baselined,
+                            stats.conflicts_skipped, stats.failed))
+                    end,
+                })
+        end
+    end)
 end
 
 return WebDAVSync

@@ -110,17 +110,33 @@ local function dispatch_auto_chain(opts)
     local trigger = opts.trigger
     local progress_on = opts.progress_on
     local books_on = opts.books_on
+    -- One in-flight lock for the whole chain, held by this function and
+    -- released when the last phase reports in. Phases pass hold_lock so
+    -- they neither check nor touch the lock — and a manual tap landing
+    -- between phases sees "already in progress" instead of racing the
+    -- chain. (The chain starts from a plain call context, never from
+    -- inside a bg job, so acquiring here is safe.)
+    acquire_sync_lock()
+    local chain_closed = false
+    local function finish_chain()
+        if chain_closed then return end
+        chain_closed = true
+        release_sync_lock()
+    end
     if progress_on and books_on then
         local chain_stats = runner.make_empty_chain_stats()
         plugin:doProgressSync({
             trigger = trigger,
             silent_mode = true,
             chain_stats = chain_stats,
+            hold_lock = true,
             on_done = function()
                 plugin:maybeRunBookAutoSync({
                     silent_mode = true,
                     chain_stats = chain_stats,
+                    hold_lock = true,
                     on_done = function()
+                        finish_chain()
                         if runner.chain_total_failed(chain_stats) > 0 then
                             runner.show_chain_summary(chain_stats)
                         end
@@ -129,9 +145,18 @@ local function dispatch_auto_chain(opts)
             end,
         })
     elseif progress_on then
-        plugin:doProgressSync({ trigger = trigger, silent_mode = true })
+        plugin:doProgressSync({
+            trigger = trigger,
+            silent_mode = true,
+            hold_lock = true,
+            on_done = finish_chain,
+        })
     else
-        plugin:maybeRunBookAutoSync({ silent_mode = true })
+        plugin:maybeRunBookAutoSync({
+            silent_mode = true,
+            hold_lock = true,
+            on_done = finish_chain,
+        })
     end
 end
 

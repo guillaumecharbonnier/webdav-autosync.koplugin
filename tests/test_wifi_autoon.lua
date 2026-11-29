@@ -24,6 +24,7 @@ end
 package.loaded["ui/uimanager"] = {
     show = function(_, w) table.insert(shown, w) end,
     nextTick = function(_, f) f() end,
+    scheduleIn = function() end,
     close = function() end,
 }
 package.loaded["ui/widget/infomessage"] = class_stub("InfoMessage")
@@ -52,7 +53,12 @@ package.loaded["settings"] = {
         return t[key] or default
     end,
 }
-package.loaded["triggers"] = { check_in_flight = function() return false end }
+local triggers_mock = { check_in_flight = function() return false end, acquires = 0, releases = 0 }
+-- The entries now acquire/release around the bg job; count to prove
+-- every path (including early returns) balances.
+triggers_mock.acquire_sync_lock = function() triggers_mock.acquires = triggers_mock.acquires + 1 end
+triggers_mock.release_sync_lock = function() triggers_mock.releases = triggers_mock.releases + 1 end
+package.loaded["triggers"] = triggers_mock
 
 package.loaded["ui/network/manager"] = {
     isWifiOn = function() return wifi.state end,
@@ -158,5 +164,12 @@ check("refresh+wifi-off: focus feedback survived",
     oc ~= nil and last and last.class == "InfoMessage"
     and (last.text or ""):find("up to date") ~= nil,
     last and (last.class .. ":" .. tostring(last.text)) or "none")
+
+-- 7: the bg-job lock pairing: every acquired lock was released once
+--    all flows completed (spawned jobs release on finish, early
+--    returns never acquire).
+check("lock: acquires == releases after all flows",
+    triggers_mock.acquires == triggers_mock.releases and triggers_mock.acquires > 0,
+    string.format("a=%d r=%d", triggers_mock.acquires, triggers_mock.releases))
 
 os.exit(failures == 0 and 0 or 1)

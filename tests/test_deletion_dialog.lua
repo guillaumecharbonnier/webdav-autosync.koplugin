@@ -5,10 +5,18 @@
 -- scrollable body pane attached via ButtonDialog:addWidget, while the four
 -- decision buttons stay pinned below. Drives the REAL exported
 -- runner.resolve_deletions_interactive against stubbed widgets.
+--
+-- 1.9 note: the dialogs are now coroutine-parked (bg.await), so every
+-- scenario runs the resolver inside a REAL bg job on the REAL bg engine —
+-- the harness only fakes UIManager's scheduler. Showing a dialog parks the
+-- flow and returns; pressing a button (or tap-closing) resumes it, so the
+-- apply/stats/on_done side effects run inside the press call, mirroring a
+-- real tap resuming the parked job.
 -- Run from repo root:  lua5.1 tests/test_deletion_dialog.lua
 package.path = (arg[0]:match("^(.*)/[^/]+$") or ".") .. "/../?.lua;" .. package.path
 
 local shown, closed = {}, {}
+local deferred = {}
 
 package.loaded["ui/uimanager"] = {
     show = function(_, w) table.insert(shown, w) end,
@@ -16,8 +24,9 @@ package.loaded["ui/uimanager"] = {
     forceRePaint = function() end,
     broadcastEvent = function() end,
     scheduleIn = function() end,
+    nextTick = function(_, f) table.insert(deferred, f) end,
 }
-package.loaded["ui/widget/infomessage"] = { new = function(_, t) return { class = "InfoMessage", text = t.text } end }
+package.loaded["ui/widget/infomessage"] = { new = function(_, t) return { class = "InfoMessage", text = t.text, timeout = t.timeout } end }
 package.loaded["ui/event"] = { new = function(_, name) return { name = name } end }
 package.loaded["logger"] = { dbg = function() end, info = function() end,
                              warn = function() end, error = function() end }
@@ -31,6 +40,9 @@ package.loaded["triggers"] = {
     release_sync_lock = function() end,
     check_in_flight = function() return false end,
 }
+package.loaded["settings"] = { get = function(_, default) return default end }
+package.loaded["luasettings"] = {}
+package.loaded["datastorage"] = {}
 
 -- Lazily required inside deletion_dialog_body.
 package.loaded["ui/font"] = { getFace = function() return { size = 18 } end }
@@ -95,15 +107,31 @@ package.loaded["sync"] = {
 }
 
 local runner = require("runner")
+local bg = require("bg")
 
 local failures = 0
 local function check(name, cond, extra)
     if cond then print("PASS  " .. name)
-    else failures = failures + 1; print("FAIL  " .. name .. (extra and ("  [" .. extra .. "]") or "")) end
+    else
+        failures = failures + 1
+        print("FAIL  " .. name .. (extra and ("  [" .. extra .. "]") or ""))
+    end
+end
+
+-- Run fn inside a real bg job; drain any nextTick deferrals afterwards.
+local function run_flow(fn)
+    bg.spawn("test-flow", fn)
+    local guard = 0
+    while #deferred > 0 and guard < 50 do
+        guard = guard + 1
+        local batch = deferred
+        deferred = {}
+        for _, f in ipairs(batch) do f() end
+    end
 end
 
 local function scenario()
-    shown, closed, dialogs, applied = {}, {}, {}, {}
+    shown, closed, dialogs, applied, deferred = {}, {}, {}, {}, {}
     text_height = 5000
 end
 
@@ -134,14 +162,20 @@ local function press(dialog, text)
 end
 
 local PLAN = { local_folder = "/mnt/onboard/Vahid", actions = { conflicts = {} } }
+local function resolve_with(deletions, stats, on_done)
+    run_flow(function()
+        runner.resolve_deletions_interactive(PLAN, deletions, stats, on_done)
+    end)
+end
 
 -- 1: batch dialog layout contract — compact title, scrollable full list,
 --    all five rels present, pane capped below half the screen.
 scenario()
 local deletions, stats, done_calls = mk_deletions(), fresh_stats(), 0
-runner.resolve_deletions_interactive(PLAN, deletions, stats, function() done_calls = done_calls + 1 end)
+resolve_with(deletions, stats, function() done_calls = done_calls + 1 end)
 local batch = dialogs[1]
 check("batch dialog shown", batch ~= nil and shown[1] == batch)
+check("flow parked on the dialog", done_calls == 0 and bg.job_name() == "test-flow")
 check("title compact: counts, no file names",
     batch.title:find("5") ~= nil and batch.title:find("3 deleted on device") ~= nil
     and batch.title:find("2 deleted on server") ~= nil
@@ -158,12 +192,17 @@ check("body grouped by direction",
 check("pane height capped (<= 45% of screen)",
     body and body.dimen.h <= math.floor(1404 * 0.45) and body.dimen.h > 0,
     body and tostring(body.dimen.h))
+-- Retire this scenario's parked job before the next scenario() resets
+-- state: only one bg job lives at a time.
+dialogs[1].tap_close_callback()
 check("short list shrinks the pane", (function()
     scenario()
     text_height = 100
-    runner.resolve_deletions_interactive(PLAN, mk_deletions(), fresh_stats(), function() end)
+    resolve_with(mk_deletions(), fresh_stats(), function() end)
     local b = dialogs[1].added[1]
-    return b.dimen.h == 100 + 2 * 5
+    local h = b and b.dimen.h
+    dialogs[1].tap_close_callback()
+    return h == 100 + 2 * 5
 end)())
 
 -- 1b: physical page keys (Forma side buttons). Regression for the device
@@ -172,7 +211,7 @@ end)())
 -- The pane must instead page by a full crop and never call the notify
 -- (the stub's _onPageScrollToRow raises, so any call surfaces as a FAIL).
 scenario()
-runner.resolve_deletions_interactive(PLAN, mk_deletions(), fresh_stats(), function() end)
+resolve_with(mk_deletions(), fresh_stats(), function() end)
 local pane = dialogs[1].added[1]
 local ok_down, ret_down = pcall(pane.onScrollPageDown, pane)
 check("keys: PgFwd pages the pane down, no crash/notify",
@@ -188,22 +227,25 @@ pane._is_scrollable = false
 local ok_none, ret_none = pcall(pane.onScrollPageDown, pane)
 check("keys: non-scrollable pane leaves keys unhandled",
     ok_none and ret_none == false)
+dialogs[1].tap_close_callback() -- retire the parked job
 
--- 2: Delete all -> every entry propagated, on_done exactly once.
+-- 2: Delete all -> every entry propagated, on_done exactly once, job
+--    retires (lock would be released here in production via on_finish).
 scenario()
 deletions, stats, done_calls = mk_deletions(), fresh_stats(), 0
-runner.resolve_deletions_interactive(PLAN, deletions, stats, function() done_calls = done_calls + 1 end)
+resolve_with(deletions, stats, function() done_calls = done_calls + 1 end)
 press(dialogs[1], "Delete all")
 check("delete all: propagated all 5", #applied == 5, tostring(#applied))
 check("delete all: right kinds",
     applied[1].action == "delete_remote" and applied[4].action == "delete_local")
 check("delete all: stats", stats.deleted_remote == 3 and stats.deleted_local == 2)
 check("delete all: on_done once", done_calls == 1 and closed[1] == dialogs[1])
+check("delete all: job retired", bg.job_name() == nil)
 
--- 3: dismissal (outside tap) -> Later semantics, no action, lock released.
+-- 3: dismissal (outside tap) -> Later semantics, no action, flow resumed.
 scenario()
 deletions, stats, done_calls = mk_deletions(), fresh_stats(), 0
-runner.resolve_deletions_interactive(PLAN, deletions, stats, function() done_calls = done_calls + 1 end)
+resolve_with(deletions, stats, function() done_calls = done_calls + 1 end)
 dialogs[1].tap_close_callback()
 check("dismiss: deferred all", stats.deferred_deletions == 5 and #applied == 0)
 check("dismiss: on_done once", done_calls == 1)
@@ -212,7 +254,7 @@ check("dismiss: on_done once", done_calls == 1)
 --    choices, continuation runs exactly once at the very end.
 scenario()
 deletions, stats, done_calls = mk_deletions(), fresh_stats(), 0
-runner.resolve_deletions_interactive(PLAN, deletions, stats, function() done_calls = done_calls + 1 end)
+resolve_with(deletions, stats, function() done_calls = done_calls + 1 end)
 press(dialogs[1], "Review each")
 local n = #deletions
 local expectations = { "delete", "restore", "later", "dismiss", "delete" }
@@ -238,5 +280,17 @@ check("review: counters",
     and stats.deleted_local == 1,     -- entry5 remote_gone deleted
     string.format("dr=%d rs=%d df=%d dl=%d",
         stats.deleted_remote, stats.restored, stats.deferred_deletions, stats.deleted_local))
+
+-- 5: double-answer guard — the parked flow resumes exactly once even if a
+--    button and a dismissal both fire (bg.await single-fire contract).
+scenario()
+deletions, stats, done_calls = mk_deletions(), fresh_stats(), 0
+resolve_with(deletions, stats, function() done_calls = done_calls + 1 end)
+press(dialogs[1], "Delete all")
+dialogs[1].tap_close_callback() -- late dismiss after the button already answered
+press(dialogs[1], "Restore all") -- and a stray second button press
+check("double-answer: still exactly one resolution",
+    done_calls == 1 and stats.deleted_remote == 3 and stats.restored == 0,
+    string.format("done=%d dr=%d rs=%d", done_calls, stats.deleted_remote, stats.restored))
 
 os.exit(failures == 0 and 0 or 1)

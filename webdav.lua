@@ -144,6 +144,322 @@ local function parse_propfind_response(body)
     return list
 end
 
+-- ---------- background (non-blocking) transport ----------
+--
+-- Inside a bg.lua job coroutine, do_request routes through the machinery
+-- below instead of blocking LuaSocket. The reader keeps painting and
+-- turning pages while bytes flow: every would-block point yields the
+-- sync coroutine to the bg pump and returns control to UIManager. The
+-- wire contract (the code/headers/status triple, transport failures as
+-- a string code) is identical to the blocking path, so every caller
+-- above do_request is transport-agnostic.
+--
+-- bg is loaded defensively: offline test harnesses stub out just enough
+-- of KOReader to load webdav.lua, and a bg that fails to require simply
+-- pins us to the blocking path forever.
+local ok_bg, bg = pcall(require, "bg")
+if not ok_bg then bg = nil end
+-- Plain socket module (socket.http alone doesn't expose .tcp/.gettime).
+-- Same defensive pcall: without it the async path can't run and
+-- async_enabled stays false.
+local ok_sk, socket = pcall(require, "socket")
+if not ok_sk then socket = nil end
+
+local function async_enabled()
+    return socket ~= nil and bg ~= nil and type(bg.in_async) == "function" and bg.in_async() == true
+end
+
+--- base64 for the Basic auth header (LuaSocket's own http path uses
+--- mime.b64; we keep a tiny local copy so the async path needs no mime).
+local B64_CH = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function b64(s)
+    local out = {}
+    for i = 1, #s, 3 do
+        local b1, b2, b3 = s:byte(i, i + 2)
+        local v = b1 * 65536 + (b2 or 0) * 256 + (b3 or 0)
+        local chars = {}
+        for e = 3, 0, -1 do
+            local d = math.floor(v / 64 ^ e) % 64 + 1
+            table.insert(chars, B64_CH:sub(d, d))
+        end
+        -- 1 leftover byte -> 2 chars + "==", 2 -> 3 chars + "=", 3 -> 4 chars
+        local keep = 2 + (b2 and 1 or 0) + (b3 and 1 or 0)
+        table.insert(out, table.concat(chars, "", 1, keep) .. string.rep("=", 4 - keep))
+    end
+    return table.concat(out)
+end
+
+local ASYNC_BLOCK_TIMEOUT = 30      -- s of total silence before giving up
+local ASYNC_CHUNK = 64 * 1024       -- read granularity; bounds the prefix buffer
+
+--- One non-blocking HTTP exchange. `request` uses the same table shape
+--- socket.http.request accepts (url, method, headers, source, sink,
+--- user, password). Throws on *structural* failures (our own bug or an
+--- API surprise) so do_request can permanently fall back to the
+--- blocking transport; ordinary network outcomes are RETURNED as values
+--- like on the blocking path.
+--- Returns code, headers, status — the blocking path's triple.
+local function do_request_async(label, request)
+    local url = request.url
+    local scheme, hostport, rest = url:match("^(https?)://([^/%?]+)(.*)$")
+    if not scheme then error("cannot parse url: " .. tostring(url)) end
+    local host = hostport:match("^(.*)@[^@]*$") or hostport:gsub(":%d+$", "")
+    local port = tonumber(hostport:match(":(%d+)$")) or (scheme == "https" and 443 or 80)
+    local path = rest
+    if path == "" then path = "/" end
+    local method = request.method or "GET"
+    local block = request._async_block or ASYNC_BLOCK_TIMEOUT
+
+    local sock = socket.tcp()
+    if not sock then error("socket.tcp() failed") end
+    sock:settimeout(0)
+    if scheme == "https" then
+        local ok_ssl, ssl = pcall(require, "ssl")
+        if not ok_ssl or not ssl then error("ssl module unavailable") end
+        local wrapped, werr = ssl.wrap(sock, {
+            mode = "client",
+            protocol = "all",
+            options = { "all", "no_sslv2", "no_sslv3" },
+        })
+        if not wrapped then error("ssl wrap failed: " .. tostring(werr)) end
+        sock = wrapped
+    end
+
+    local deadline = socket.gettime() + block
+    local function note_progress()
+        deadline = socket.gettime() + block
+    end
+    -- Would-block helper: yield to the pump, or fail once the inactivity
+    -- budget dies. Deliberately no total-time cap: the blocking path's
+    -- socketutil "total" budget is what killed big Koofr transfers with
+    -- wantread; silence is the only meaningful failure signal when bytes
+    -- keep arriving.
+    local function wait_io(mode)
+        if socket.gettime() > deadline then return false end
+        bg.wait_socket(mode)
+        return true
+    end
+
+    -- Declared before the read helpers so sink-failure inside a_bytes
+    -- binds to the upvalue, not a stray global.
+    local body_read = 0
+    local sink = request.sink or function() return true end
+    local sink_failed = nil
+
+    local function a_send(data)
+        local i = 1
+        while i <= #data do
+            local res, err = sock:send(data, i)
+            if res then
+                i = i + res
+                note_progress()
+            elseif err == "timeout" or err == "wantwrite" then
+                if not wait_io("w") then return nil, "timeout" end
+            elseif err == "wantread" then
+                if not wait_io("r") then return nil, "timeout" end
+            else
+                return nil, err
+            end
+        end
+        return true
+    end
+
+    -- Line read (status/header lines); returns line, or nil, err.
+    local function a_line()
+        local prefix
+        while true do
+            local line, err, partial = sock:receive("*l", prefix)
+            if line then return line end
+            prefix = (partial and partial ~= "") and partial or prefix
+            if err == "closed" then return nil, "closed" end
+            if err ~= "timeout" and err ~= "wantread" and err ~= "wantwrite" then
+                return nil, err
+            end
+            if not wait_io("r") then return nil, "timeout" end
+        end
+    end
+
+    -- Exact n-byte read; feeds chunks to `feed`. Early "closed" is a
+    -- truncated body -> error, like LuaSocket's http on CL bodies.
+    local function a_bytes(n, feed)
+        local acc
+        local left = n
+        while left > 0 do
+            if sink_failed then return sink_failed end
+            local want = math.min(left, ASYNC_CHUNK)
+            local data, err, partial = sock:receive(want, acc)
+            if data then
+                acc = nil
+                feed(data)
+                left = left - #data
+                note_progress()
+            else
+                if partial and partial ~= "" then acc = partial end
+                if err == "closed" then return nil, "closed" end
+                if err ~= "timeout" and err ~= "wantread" and err ~= "wantwrite" then
+                    return nil, err
+                end
+                if not wait_io("r") then return nil, "timeout" end
+            end
+        end
+        return true
+    end
+
+    local function feed(chunk)
+        body_read = body_read + #chunk
+        local okc, errc = sink(chunk)
+        if not okc then sink_failed = tostring(errc) end
+    end
+    local function finish_sink()
+        -- ltn12 sinks close their file on the nil pump signal.
+        pcall(function() sink(nil) end)
+    end
+    local function close_sock()
+        pcall(function() sock:close() end)
+    end
+
+    local function run()
+        -- Connect (+ TLS handshake): wrap first, connect on the wrapped
+        -- socket, drive dohandshake() through its want* states.
+        while true do
+            local res, cerr = sock:connect(host, port)
+            if res or cerr == "already connected" then break end
+            if cerr == "timeout" or cerr == "Operation already in progress" then
+                if not wait_io("w") then close_sock(); return "timeout" end
+            else
+                close_sock()
+                return cerr
+            end
+        end
+        if scheme == "https" then
+            while true do
+                local res, herr = sock:dohandshake()
+                if res then break end
+                if herr == "wantread" then
+                    if not wait_io("r") then close_sock(); return "timeout" end
+                elseif herr == "wantwrite" then
+                    if not wait_io("w") then close_sock(); return "timeout" end
+                else
+                    close_sock()
+                    return herr or "handshake failed"
+                end
+            end
+        end
+
+        -- Request head. Header keys arrive as the caller spelled them
+        -- (Content-Type/Depth/Content-Length) and go out verbatim.
+        local lines = {
+            string.format("%s %s HTTP/1.1", method, path),
+            "Host: " .. ((port == (scheme == "https" and 443 or 80)) and host or (host .. ":" .. port)),
+            "User-Agent: " .. (socketutil and socketutil.USER_AGENT or "webdav-autosync/KOReader"),
+            "Accept: */*",
+            "Connection: close",
+        }
+        if request.user and request.user ~= "" and request.password and request.password ~= "" then
+            table.insert(lines, "Authorization: Basic " .. b64(request.user .. ":" .. request.password))
+        end
+        for k, v in pairs(request.headers or {}) do
+            table.insert(lines, tostring(k) .. ": " .. tostring(v))
+        end
+        local head_ok, head_err = a_send(table.concat(lines, "\r\n") .. "\r\n\r\n")
+        if not head_ok then close_sock(); return head_err end
+
+        -- Request body via the ltn12 source, if any. A send failure
+        -- mid-body (server hung up early on e.g. 401) ends the body and
+        -- falls through to response reading; the response (or its
+        -- absence) is what the caller hears about, like on the blocking
+        -- path. Source-side read errors are swallowed for the same
+        -- reason: one final read of a half-closed file must not mask a
+        -- real server answer.
+        if request.source then
+            local read = request.source()
+            if read then
+                while true do
+                    local chunk = read()
+                    if chunk == nil then break end
+                    if chunk ~= "" and not a_send(chunk) then break end
+                end
+            end
+        end
+
+        -- Response head.
+        local status_line, lerr = a_line()
+        if not status_line then close_sock(); return lerr end
+        local code = tonumber(tostring(status_line):match("^HTTP/%d%.%d%s+(%d%d%d)"))
+        local reason = tostring(status_line):match("^HTTP/%d%.%d%s+%d%d%d%s*(.*)$") or ""
+        local headers = {}
+        while true do
+            local line, herr = a_line()
+            if not line then close_sock(); return herr end
+            if line == "" then break end
+            local name, value = line:match("^([^:]+):%s*(.*)$")
+            if name then headers[name:lower()] = value end
+        end
+
+        -- Response body.
+        local cl = tonumber(headers["content-length"] or "")
+        local chunked = headers["transfer-encoding"]
+            and headers["transfer-encoding"]:lower():find("chunked") ~= nil
+        if code ~= 204 and code ~= 304 then
+            if chunked then
+                while true do
+                    local size_line, serr = a_line()
+                    if not size_line then close_sock(); return serr end
+                    local size = tonumber(tostring(size_line):match("^(%x+)"), 16) or 0
+                    if size == 0 then
+                        while true do
+                            local t, terr = a_line()
+                            if not t then close_sock(); return terr end
+                            if t == "" then break end
+                        end
+                        break
+                    end
+                    local b_ok, b_err = a_bytes(size, feed)
+                    if not b_ok then close_sock(); return b_err end
+                    local _, cerr2 = a_line() -- CRLF after each chunk
+                    if cerr2 then close_sock(); return cerr2 end
+                    if sink_failed then close_sock(); return sink_failed end
+                end
+            elseif cl then
+                local b_ok, b_err = a_bytes(cl, feed)
+                if not b_ok then close_sock(); return b_err end
+            elseif code and code >= 200 and code < 300 then
+                -- Unknown length: read until the connection closes.
+                local acc
+                while true do
+                    local data, err, partial = sock:receive(ASYNC_CHUNK, acc)
+                    if data then
+                        acc = nil
+                        feed(data)
+                        note_progress()
+                    else
+                        if partial and partial ~= "" then feed(partial) end
+                        acc = nil
+                        if err == "closed" then break end
+                        if err ~= "timeout" and err ~= "wantread" and err ~= "wantwrite" then
+                            close_sock(); return err
+                        end
+                        if not wait_io("r") then close_sock(); return "timeout" end
+                    end
+                    if sink_failed then close_sock(); return sink_failed end
+                end
+            end
+        end
+        finish_sink()
+        close_sock()
+        if sink_failed then return sink_failed end
+        logger.dbg(string.format("webdav_autosync: %s url=%s status=%s bytes=%d async=1",
+            label, request.url, tostring(code), body_read))
+        if not code then return "closed" end
+        return code, headers, code .. " " .. reason
+    end
+
+    local ok_run, r1, r2, r3 = pcall(run)
+    close_sock()
+    if not ok_run then error(r1) end -- structural: propagate to do_request fallback
+    return r1, r2, r3
+end
+
 --- Send one HTTP request, threading socketutil's timeout pair around it
 --- and emitting one dbg line on the way out. Caller passes a fully-formed
 --- `request` table (already has url + method + headers + sink/source +
@@ -155,7 +471,26 @@ end
 --- call produced: code, headers, status. The status string is what
 --- socket.http puts after the status code; on transport-level failure the
 --- code is a string (e.g. "timeout", "closed") and headers/status are nil.
+---
+--- Transport selection: inside a live bg job coroutine (and with a
+--- healthy async engine) the non-blocking path runs, so the UI loop
+--- never stalls. A *structural* async failure (thrown, not returned)
+--- disables the async engine for the rest of the process and re-runs
+--- THIS request over the blocking path; returned error codes are real
+--- outcomes and are passed straight to the caller. Re-running is safe
+--- because a throw only happens before any sink byte was produced — a
+--- half-fed sink (file handle mid-write) can never be replayed, and the
+--- async path never throws once bytes started flowing.
 local function do_request(label, request, timeout_pair)
+    if async_enabled() then
+        local ok_a, a1, a2, a3 = pcall(do_request_async, label, request)
+        if ok_a then
+            return a1, a2, a3
+        end
+        logger.warn("webdav_autosync: async transport failed (" .. tostring(a1)
+            .. ") — falling back to blocking path")
+        if bg and bg.async_broken_mark then bg.async_broken_mark() end
+    end
     if socketutil and socketutil.set_timeout then
         if timeout_pair then
             socketutil:set_timeout(timeout_pair[1], timeout_pair[2])
@@ -171,6 +506,44 @@ local function do_request(label, request, timeout_pair)
         "webdav_autosync: %s url=%s status=%s",
         label, request.url, tostring(code)))
     return code, headers, status
+end
+
+--- Classify an error as transient — a blip worth retrying silently —
+--- versus a real answer that deserves the user's attention.
+---
+--- Transient: transport-level stalls and resets, plus 5xx/429 server
+--- answers. That class covers exactly what the server throws on oversized
+--- syncs: LuaSec returns "wantread"/"wantwrite" whenever its blocking
+--- wait expires mid-transfer on a big body — the bytes are fine, the
+--- server is fine, the wait was just too short. Not transient: 4xx
+--- (auth, missing, forbidden — config problems), 501 (permanent refusal),
+--- and anything our own code rejects (rename failures, path guards).
+--- Input is whatever surfaced as the error: a numeric HTTP status, a
+--- socket code ("timeout"/"closed"), or an assembled message string
+--- ("List failed: timeout ...", "HTTP 503 ...") — matched case-
+--- insensitively.
+local TRANSIENT_PATTERNS = {
+    "wantread", "wantwrite", "timeout", "closed", "connection reset",
+    "broken pipe", "host or service not provided", "not known",
+    "unreachable", "connection refused", "no route to host",
+    "network is unreachable", "network is down",
+    "internal server error", "bad gateway", "service unavailable",
+    "gateway time", "too many requests", "temporarily unavailable",
+}
+local function is_transient(v)
+    if type(v) == "number" then
+        if v == 429 then return true end
+        return v >= 500 and v < 600 and v ~= 501
+    end
+    if type(v) ~= "string" then return false end
+    local s = v:lower()
+    for _, p in ipairs(TRANSIENT_PATTERNS) do
+        if s:find(p, 1, true) then return true end
+    end
+    -- "HTTP 5xx" assembled by the action-layer messages, minus 501.
+    if s:find("http 5%d%d") and not s:find("http 501") then return true end
+    if s:find("http 429") then return true end
+    return false
 end
 
 --- List a WebDAV URL (single level). Returns list of { href, is_collection, path }.
@@ -440,6 +813,10 @@ local function download_file(remote_url, local_path, username, password, atomic)
         user = (username and username ~= "") and username or nil,
         password = (password and password ~= "") and password or nil,
     }, socketutil and { socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT } or nil)
+    -- The ltn12 sink closes the handle on any pump that reached its end;
+    -- on transport errors raised before the sink ran the handle would
+    -- leak (KOReader keeps no GC grace for io files worth relying on).
+    pcall(function() f:close() end)
     if type(code) ~= "number" or code ~= 200 then
         os.remove(write_path)
         return nil, "HTTP " .. tostring(code)
@@ -522,6 +899,7 @@ local function upload_file(remote_url, local_path, username, password)
         user = (username and username ~= "") and username or nil,
         password = (password and password ~= "") and password or nil,
     }, socketutil and { socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT } or nil)
+    pcall(function() f:close() end) -- see download_file: abort-safe handle close
     if type(code) ~= "number" or code < 200 or code > 299 then
         return nil, "HTTP " .. tostring(code)
     end
@@ -614,4 +992,5 @@ return {
     delete = delete,
     prune_empty_remote_dirs = prune_empty_remote_dirs,
     parse_http_date = parse_http_date,
+    is_transient = is_transient,
 }

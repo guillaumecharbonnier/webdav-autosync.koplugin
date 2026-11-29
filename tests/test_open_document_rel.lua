@@ -29,9 +29,11 @@ local function realpath(p)
 end
 
 -- Stub every module runner.lua pulls in, so runner loads standalone.
+-- (bg is NOT stubbed: it's real plugin code whose deps are all covered
+-- by the stubs below — loading it exercises its require-time path.)
 local empty = {}
 for _, m in ipairs({ "ui/uimanager", "ui/widget/infomessage", "ui/widget/buttondialogtitle",
-                     "ui/event", "logger", "sync", "triggers",
+                     "ui/event", "logger", "sync", "triggers", "settings",
                      "luasettings", "datastorage", "util", "webdav" }) do
     package.loaded[m] = setmetatable({}, { __index = empty })
 end
