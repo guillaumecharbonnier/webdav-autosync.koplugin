@@ -263,6 +263,36 @@ end
 
 if bg and bg.on_job_end then bg.on_job_end(pool_close) end
 
+-- ---- single-walk cache (chain-scoped, opt-in) --------------------------------
+-- A "sync everything" chain plans TWO phases (progress, then books) and both
+-- walk the same remote tree: the recursive Depth:1 fallback makes that ~350
+-- requests twice per tap. walk_cache_enable(true) pins the first completed
+-- list_all result for the duration of the chain; the chain owner MUST close
+-- it (false) on every exit path. Safe to share between phases because the
+-- progress phase only writes inside .sdr paths, which the book planner's
+-- view of the tree does not contain — so writes below .sdr/ do not
+-- invalidate; anything else does, immediately.
+local walk_cache_on = false
+local walk_cache = nil          -- { url = <normalized base>, entries = {...} }
+
+local function walk_cache_enable(on)
+    walk_cache_on = on == true
+    walk_cache = nil            -- never carry a result across enable/disable
+    logger.dbg("webdav_autosync: walk_cache on=" .. tostring(walk_cache_on))
+end
+
+local function walk_cache_touch(label, url, code)
+    if (label == "PUT" or label == "DELETE" or label == "MKCOL")
+            and type(code) == "number" and code < 400 then
+        if not walk_cache then return end
+        local low = tostring(url):lower()
+        if low:find("%.sdr/") or low:find("%.sdr$") then return end
+        walk_cache = nil
+        logger.dbg("webdav_autosync: walk_cache invalidated by " .. label
+            .. " url=" .. tostring(url))
+    end
+end
+
 --- One non-blocking exchange on a FRESH or POOLED connection. Takes the
 --- URL already parsed (see the do_request_async wrapper below for the
 --- contract). `pooled_ok` allows grabbing the keep-alive connection for
@@ -427,6 +457,20 @@ local function attempt(label, request, key, scheme, host, port, path, method,
                 end
                 local wrapped, werr = ssl_mod.wrap(sock, wrap_cfg)
                 if not wrapped then error("ssl wrap failed: " .. tostring(werr)) end
+                -- THE wrapped socket carries LuaSec's OWN timeout: the raw
+                -- socket's settimeout(0) does not propagate through the wrap,
+                -- and LuaSec's default is to BLOCK inside poll() until data
+                -- arrives instead of returning wantread/wantwrite. Without
+                -- this line every TLS request ran "async" yet never yielded:
+                -- the whole UI froze for every round-trip of the walk (the
+                -- device-side freeze of every field round, proven by the
+                -- 12/05 round-4 log — fewer than 40 pump ticks across a 14 s
+                -- walk). luasec's own samples/wantread and copas set the
+                -- timeout on the wrapped socket for exactly this reason.
+                -- No pcall: a LuaSec without settimeout must NOT silently
+                -- re-freeze the UI — throw, fall back blocking, mark async
+                -- broken (the 3-streak guard) like any structural surprise.
+                wrapped:settimeout(0)
                 sock = wrapped
                 -- sni/checkhostname are the fork's methods; tolerate builds
                 -- that lack them (pcall) rather than losing async wholesale.
@@ -672,6 +716,7 @@ local function do_request(label, request, timeout_pair)
                 async_active_logged = true
                 logger.info("webdav_autosync: async transport active")
             end
+            walk_cache_touch(label, request.url, a1)
             return a1, a2, a3
         end
         async_throw_streak = async_throw_streak + 1
@@ -697,6 +742,7 @@ local function do_request(label, request, timeout_pair)
     logger.dbg(string.format(
         "webdav_autosync: %s url=%s status=%s",
         label, request.url, tostring(code)))
+    walk_cache_touch(label, request.url, code)
     return code, headers, status
 end
 
@@ -719,6 +765,11 @@ local TRANSIENT_PATTERNS = {
     "broken pipe", "host or service not provided", "not known",
     "unreachable", "connection refused", "no route to host",
     "network is unreachable", "network is down",
+    -- glibc's EAI_AGAIN phrasing: THE post-suspend DNS blip (resolver
+    -- answers before the route is fully up). Retrying a moment later is
+    -- the fix; the runner's offline check aborts the ladder when the
+    -- radio is provably down instead.
+    "name resolution",
     "internal server error", "bad gateway", "service unavailable",
     "gateway time", "too many requests", "temporarily unavailable",
 }
@@ -860,9 +911,15 @@ local infinity_degenerate = {}
 --- The recursion itself uses the raw (percent-encoded) form as the request
 --- URL so strict servers don't 400 on paths containing spaces or other
 --- reserved chars.
-local function list_all(base_url, username, password)
+local function list_all(base_url, username, password, on_dir)
     base_url = normalize_url(base_url)
     local base_domain = base_url:match("^(https?://[^/]+)") or ""
+
+    if walk_cache_on and walk_cache and walk_cache.url == base_url then
+        logger.dbg("webdav_autosync: list_all cache hit entries=" .. tostring(#walk_cache.entries))
+        if on_dir then on_dir() end
+        return walk_cache.entries
+    end
 
     if base_domain ~= "" and not infinity_unsupported[base_domain]
             and not infinity_degenerate[base_domain] then
@@ -886,6 +943,8 @@ local function list_all(base_url, username, password)
             end
             if #all > 0 then
                 logger.dbg("webdav_autosync: list_all depth=infinity entries=" .. tostring(#all))
+                if on_dir then on_dir() end
+                if walk_cache_on then walk_cache = { url = base_url, entries = all } end
                 return all
             end
             -- Degenerate answer: valid 2xx, but not one child of the base
@@ -936,6 +995,7 @@ local function list_all(base_url, username, password)
         if not list then
             return nil, code, err
         end
+        if on_dir then on_dir() end
         -- Self-skip key: e.path is decoded, so decode the request URL's path
         -- the same way before comparing. Otherwise a recursive call (whose
         -- url is encoded) would never match its own decoded e.path entry,
@@ -966,6 +1026,7 @@ local function list_all(base_url, username, password)
     end
     local ok, c, m = recurse(base_url)
     if not ok then return nil, c, m end
+    if walk_cache_on then walk_cache = { url = base_url, entries = all } end
     return all
 end
 
@@ -1176,6 +1237,7 @@ return {
     url_encode = url_encode,
     list_one = list_one,
     list_all = list_all,
+    walk_cache_enable = walk_cache_enable,
     download_file = download_file,
     upload_file = upload_file,
     mkcol = mkcol,

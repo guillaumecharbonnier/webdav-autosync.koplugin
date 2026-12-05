@@ -59,6 +59,128 @@ local settings = require("settings")
 -- later and only reports after the last attempt fails.
 local PLAN_RETRY_DELAYS = { 20, 60 }
 
+-- Is the network *provably* down? Cheap, local-only probes (no DNS —
+-- DNS is what fails ambiguously): radio off or no default route means
+-- no retry ladder can possibly succeed, so the {20,60}s ladder must
+-- abort and tell the user instead of grinding for 80 s. Anything less
+-- conclusive (route up but server errors) keeps the ladder — the
+-- network being up says nothing about the server.
+local function network_down()
+    local ok_nm, NetworkMgr = pcall(require, "ui/network/manager")
+    if not ok_nm or not NetworkMgr then return false end
+    if NetworkMgr.isWifiOn and not NetworkMgr:isWifiOn() then return true end
+    if NetworkMgr.hasDefaultRoute and not NetworkMgr:hasDefaultRoute() then return true end
+    return false
+end
+
+-- ---------- on-screen progress note (manual syncs only) ----------
+-- A manual sync now runs fully in the background, which removed the old
+-- modal "Syncing…" box — and left ~25 s of total silence after the
+-- started-toast expired (field feedback: "feels frozen"). This is the
+-- replacement: a non-modal Notification toast that stays up during the
+-- job and re-paints (throttled) with scanning/transfer counts. It is a
+-- toast (KOReader closes toasts on any tap and propagates the event —
+-- reading is never blocked); the next throttled update brings it back.
+-- Every widget call is pcall-guarded: a widget surprise must never
+-- break the sync it is only annotating.
+local ProgressNote = {}
+ProgressNote.__index = ProgressNote
+
+function ProgressNote.new(title)
+    local ok_n, Notification = pcall(require, "ui/widget/notification")
+    if not ok_n or not Notification then
+        logger.warn("webdav_autosync: progress note disabled reason=widget-require-failed err="
+            .. tostring(Notification))
+        return nil
+    end
+    logger.dbg("webdav_autosync: progress note armed title=" .. tostring(title))
+    return setmetatable({
+        Notification = Notification,
+        title = title,
+        dirs = 0,
+        done_actions = 0,
+        total_actions = nil,
+        shown = nil,
+        last_paint = 0,
+        dead = false,
+    }, ProgressNote)
+end
+
+function ProgressNote:_paint(text, force)
+    if self.dead then return end
+    local now = os.time()
+    if not force and (now - self.last_paint) < 2 then return end
+    self.last_paint = now
+    -- Field rule: every attempt is logged. The 12/05 round-2 boot showed
+    -- ZERO repaints for this banner during a 13 s walk — no exception, no
+    -- toast — so a silently-skipped or silently-failed paint must never be
+    -- a mystery again. dbg = visible every paint on a debug device; the
+    -- warn names the exact widget error if one path ever dies.
+    logger.dbg("webdav_autosync: progress note paint text=" .. tostring(text))
+    local ok, err = pcall(function()
+        if self.shown then
+            -- A toast auto-closes on any user input, so close may legally
+            -- race us; a failure here must not kill the banner.
+            pcall(function() UIManager:close(self.shown) end)
+            self.shown = nil
+        end
+        self.shown = self.Notification:new{ text = text, timeout = false }
+        UIManager:show(self.shown)
+        -- SYNCHRONOUS FLUSH FOR THE FIRST (force) PAINT ONLY. The frame at
+        -- tap time must reach the screen before the coroutine enters the
+        -- blocking first request (LuaSocket resolves the hostname inside
+        -- the connect; getaddrinfo cannot be made non-blocking), and a
+        -- queued repaint would not drain until that request completes.
+        -- Throttled counter updates must NOT force the screen: each forced
+        -- flush is an e-ink marker wait (several hundred ms) inside the
+        -- main loop every ~2 s of job time — exactly the main-loop pressure
+        -- page turns need (12/05 round-3 field data). Own pcall: a paint
+        -- flush surprise must not kill a notification that is on screen.
+        if force then
+            pcall(function() UIManager:forceRePaint() end)
+        end
+    end)
+    if not ok then
+        self.dead = true
+        logger.warn("webdav_autosync: progress note disabled reason=paint-failed err="
+            .. tostring(err))
+    end
+end
+
+-- Paint at job start, BEFORE the first network call — "paint at the first
+-- server reply" is precisely what made the banner arrive ~12 s late in
+-- the field: everything before the first PROPFIND (radio state, DNS, TLS)
+-- runs inside one main-loop tick, and a slow step there freezes the frame.
+function ProgressNote:start()
+    self:_paint(self.title, true)
+end
+
+function ProgressNote:dir()
+    self.dirs = self.dirs + 1
+    self:_paint(self.title .. "  " .. tostring(self.dirs))
+end
+
+function ProgressNote:begin_actions(total)
+    self.total_actions = total
+    if total > 0 then self:_paint(self.title .. "  0/" .. tostring(total), true) end
+end
+
+function ProgressNote:action()
+    if self.total_actions and self.total_actions > 0 then
+        self.done_actions = self.done_actions + 1
+        self:_paint(self.title .. "  " .. tostring(self.done_actions)
+            .. "/" .. tostring(self.total_actions))
+    end
+end
+
+function ProgressNote:close()
+    if self.dead then return end
+    self.dead = true
+    pcall(function()
+        if self.shown then UIManager:close(self.shown); self.shown = nil end
+    end)
+end
+
 -- Seconds an auto-dismissing toast stays up.
 local TOAST_TIMEOUT = 4
 
@@ -88,12 +210,13 @@ end
 -- readable while the download is in flight, and the rename publishes a
 -- complete file — no window where a lazily-reading PDFium handle could see
 -- a half-written book.
-local function run_action_loop(plan_obj, stats, on_action_failure, open_document_path)
+local function run_action_loop(plan_obj, stats, on_action_failure, open_document_path, on_progress)
     for _, a in ipairs(plan_obj.actions.to_download) do
         if open_document_path and a.local_path == open_document_path then
             a.atomic = true
         end
         local ok, msg = sync.do_action(plan_obj, "download", a)
+        if on_progress then on_progress() end
         if ok then
             stats.downloaded = stats.downloaded + 1
             table.insert(stats.downloaded_rels, a.rel)
@@ -105,6 +228,7 @@ local function run_action_loop(plan_obj, stats, on_action_failure, open_document
     end
     for _, a in ipairs(plan_obj.actions.to_upload) do
         local ok, msg = sync.do_action(plan_obj, "upload", a)
+        if on_progress then on_progress() end
         if ok then
             stats.uploaded = stats.uploaded + 1
         else
@@ -308,11 +432,31 @@ end
 
 -- ---------- library refresh ----------
 
+-- Current file-manager folder, or nil when it cannot be determined.
+-- Per-book cache invalidation is scoped to this folder: busting the
+-- cover/metadata cache of books the user cannot currently see only
+-- schedules a regeneration storm for whenever they next browse (the
+-- 12/05 field log showed full-screen cover-regen flashes every ~2 s
+-- while scrolling, caused by our own post-sync invalidation). Books in
+-- other folders refresh on navigation anyway — the file browser
+-- re-stats its rows on every folder visit.
+local function current_fm_folder()
+    local ok_fu, filemanagerutil = pcall(require, "apps/filemanager/filemanagerutil")
+    if not ok_fu or not filemanagerutil or not filemanagerutil.getCurrentFolder then return nil end
+    local ok_f, folder = pcall(filemanagerutil.getCurrentFolder)
+    if ok_f and type(folder) == "string" and folder ~= "" then
+        return folder:gsub("/+$", "")
+    end
+    return nil
+end
+
 local function notify_library_refresh(local_folder, downloaded_rels)
     if not downloaded_rels or #downloaded_rels == 0 then return end
     if type(local_folder) ~= "string" or local_folder == "" then return end
     local trimmed = local_folder:gsub("/+$", "")
+    local fm_folder = current_fm_folder()
     local seen = {}
+    local n_skipped = 0
     for _, rel in ipairs(downloaded_rels) do
         local book_path
         local stem, ext = rel:match("^(.+)%.sdr/metadata%.([^.]+)%.lua$")
@@ -323,13 +467,18 @@ local function notify_library_refresh(local_folder, downloaded_rels)
         end
         if book_path and not seen[book_path] then
             seen[book_path] = true
-            UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", book_path))
+            local dir = book_path:match("^(.*)/[^/]+$") or ""
+            if fm_folder == nil or dir == fm_folder then
+                UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", book_path))
+            else
+                n_skipped = n_skipped + 1
+            end
         end
     end
     local n = 0
     for _ in pairs(seen) do n = n + 1 end
-    logger.dbg(string.format("webdav_autosync: notify_library_refresh affected_books=%d total_rels=%d",
-            n, #downloaded_rels))
+    logger.dbg(string.format("webdav_autosync: notify_library_refresh affected_books=%d total_rels=%d scoped=%s invalidated=%d skipped=%d",
+            n, #downloaded_rels, tostring(fm_folder), n - n_skipped, n_skipped))
     UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
 end
 
@@ -721,7 +870,16 @@ local function run_one_way(ctx)
     local silent_mode = ctx.silent_mode == true
     local chain_stats = ctx.chain_stats
     local syncing_msg
-    if not silent_mode then
+    local note
+    if ctx.show_progress then note = ProgressNote.new(_("Syncing…")) end
+    if note then
+        ctx._on_dir = function() note:dir() end
+        -- First paint at tap time, before any network call — never "at the
+        -- first server reply" (that made the banner arrive after the whole
+        -- walk in the 12/05 field round 2).
+        note:start()
+    end
+    if not silent_mode and not note then
         -- Auto-dismissing "started" toast — the old modal InfoMessage +
         -- forceRePaint was the freeze the background engine removes.
         syncing_msg = InfoMessage:new{ text = _("Syncing…"), timeout = 2 }
@@ -731,14 +889,20 @@ local function run_one_way(ctx)
     for attempt = 0, #PLAN_RETRY_DELAYS do
         downloaded, skipped, failed, err, downloaded_rels = sync.run_sync(
                 ctx.server_url, ctx.username, ctx.password,
-                ctx.local_folder, nil, ctx.file_extensions)
+                ctx.local_folder, nil, ctx.file_extensions, ctx._on_dir)
         if not err or not is_transient(err) then break end
+        if network_down() then
+            logger.info("webdav_autosync: book sync one-way plan aborted reason=network-offline")
+            err = tostring(err) .. " — " .. _("network unavailable")
+            break
+        end
         if not bg.sleep(PLAN_RETRY_DELAYS[attempt + 1]) then break end
         logger.info(string.format(
             "webdav_autosync: book sync one-way plan transient err=%s attempt=%d — retrying silently",
             tostring(err), attempt + 1))
     end
     if syncing_msg then UIManager:close(syncing_msg) end
+    if note then note:close() end
     logger.info(string.format(
         "webdav_autosync: book sync done mode=one_way downloaded=%d skipped=%d failed=%d",
         downloaded, skipped, failed))
@@ -803,7 +967,16 @@ local function run_planned(plan_fn, ctx, opts)
     local toast = opts.toast == true
 
     local syncing_msg
-    if not silent_mode then
+    local note
+    if opts.show_progress then note = ProgressNote.new(syncing_text) end
+    if note then
+        ctx._on_dir = function() note:dir() end
+        -- First paint at tap time, before any network call — never "at the
+        -- first server reply" (that made the banner arrive after the whole
+        -- walk in the 12/05 field round 2).
+        note:start()
+    end
+    if not silent_mode and not note then
         syncing_msg = InfoMessage:new{ text = syncing_text, timeout = 2 }
         UIManager:show(syncing_msg)
     end
@@ -811,11 +984,21 @@ local function run_planned(plan_fn, ctx, opts)
     -- Planning is where oversized syncs used to die with wantread on
     -- strict servers. Transient failures retry silently in the
     -- background (the reader keeps running through the backoff sleep);
-    -- only the last attempt's failure surfaces.
+    -- only the last attempt's failure surfaces. A provably-down
+    -- network (radio off / no default route) aborts the ladder
+    -- immediately — an 80 s wait could never fix it, and the field
+    -- report was indistinguishable from a hang.
     local plan_obj, err
     for attempt = 0, #PLAN_RETRY_DELAYS do
         plan_obj, err = plan_fn(ctx)
         if plan_obj or not is_transient(err) then break end
+        if network_down() then
+            logger.info(string.format(
+                "webdav_autosync: %s plan aborted reason=network-offline err=%s",
+                plan_failure_label, tostring(err)))
+            err = tostring(err) .. " — " .. _("network unavailable")
+            break
+        end
         if not bg.sleep(PLAN_RETRY_DELAYS[attempt + 1]) then break end
         logger.info(string.format(
             "webdav_autosync: %s plan transient err=%s attempt=%d — retrying silently",
@@ -824,6 +1007,7 @@ local function run_planned(plan_fn, ctx, opts)
     if syncing_msg then UIManager:close(syncing_msg) end
 
     if not plan_obj then
+        if note then note:close() end
         logger.warn(string.format(
             "webdav_autosync: %s plan failed: %s", plan_failure_label, tostring(err)))
         if chain_stats then
@@ -839,7 +1023,14 @@ local function run_planned(plan_fn, ctx, opts)
     end
 
     local stats = init_stats_from_plan(plan_obj)
-    run_action_loop(plan_obj, stats, on_action_failure, opts.open_document_path)
+    if note then
+        note:begin_actions(#plan_obj.actions.to_download + #plan_obj.actions.to_upload)
+    end
+    run_action_loop(plan_obj, stats, on_action_failure, opts.open_document_path,
+        note and function() note:action() end)
+    -- The note is job-phase furniture: retire it before cache flush and
+    -- dialogs so the summary/dialog owns the screen from here on.
+    if note then note:close() end
 
     -- Flush the cache BEFORE possibly parking for hours on the deletion
     -- / conflict dialogs: rows for actions that already ran must

@@ -17,6 +17,7 @@ local settings = require("settings")
 local triggers = require("triggers")
 local runner = require("runner")
 local sync = require("sync")
+local webdav = require("webdav")
 local bg = require("bg")
 local ui = require("ui")
 local util = require("util")
@@ -569,6 +570,11 @@ function WebDAVSync:doSync(opts)
     -- its own dedicated feedback, chains have the combined summary,
     -- auto runs stay silent-on-success.
     local toast = not is_auto and not silent_mode and not chain_stats and not focus_open_book
+    -- On-screen progress note: manual runs always; chain owners opt their
+    -- phases in explicitly (the book phase of a manual chain is is_auto
+    -- behind the scenes but still user-visible).
+    local show_progress = opts.show_progress == true
+        or (opts.show_progress == nil and not is_auto)
     local function sync_completed(stats)
         if self:offerReloadIfUpdated(stats, local_folder, auto_reload) then return end
         if not focus_open_book then return end
@@ -592,6 +598,7 @@ function WebDAVSync:doSync(opts)
         chain_stats = chain_stats,
         on_completed = sync_completed,
         toast = toast,
+        show_progress = show_progress,
     }
 
     start_job("book sync", not is_auto, opts, function(done)
@@ -609,9 +616,15 @@ function WebDAVSync:doSync(opts)
                 -- for free (once a dropped focus_open_book silently
                 -- turned "Refresh this book" into a plain full sync).
                 UIManager:show(InfoMessage:new{
-                    text = _("Turning on WiFi…"),
+                    text = _("Turning on WiFi… this can take ~10 s"),
                     timeout = 2,
                 })
+                -- KOReader's turnOnWifi blocks the main loop for the whole
+                -- radio bring-up (~10 s: association + DHCP). Without this
+                -- synchronous paint the notice would never reach the screen
+                -- before the freeze — the message is what tells the user
+                -- WHY the device is momentarily stuck.
+                pcall(function() UIManager:forceRePaint() end)
                 bg.await(function(wifi_done) NetworkMgr:turnOnWifi(wifi_done) end)
                 ctx.turn_off_wifi = true
             end
@@ -619,7 +632,7 @@ function WebDAVSync:doSync(opts)
                 logger.info("webdav_autosync: book sync start mode=two_way is_auto=" .. tostring(is_auto == true))
                 runner.run_planned(
                     function(c) return sync.plan(c.server_url, c.username, c.password,
-                            c.local_folder, c.file_extensions) end,
+                            c.local_folder, c.file_extensions, c._on_dir) end,
                     ctx,
                     {
                         silent_mode = silent_mode,
@@ -633,6 +646,7 @@ function WebDAVSync:doSync(opts)
                         on_completed = sync_completed,
                         on_done = done,
                         toast = toast,
+                        show_progress = show_progress,
                         log_done = function(stats)
                             logger.info(string.format(
                                 "webdav_autosync: book sync done mode=two_way downloaded=%d uploaded=%d unchanged=%d baselined=%d conflicts_skipped=%d failed=%d",
@@ -704,10 +718,19 @@ function WebDAVSync:syncEverything()
     -- neither re-check nor touch it, and a tap landing mid-chain sees
     -- "already in progress" instead of starting a parallel sync.
     triggers.acquire_sync_lock()
+    -- One remote walk for both phases: the progress phase's walk is
+    -- cached for the books phase (webdav.walk_cache_enable), halving the
+    -- PROPFIND storm of a manual chain. Safe because progress writes live
+    -- exclusively under .sdr/ paths, which the book planner does not
+    -- index; any non-sidecar write invalidates the cache anyway. MUST be
+    -- switched off in finish_chain — and only chains use it — so a plain
+    -- later sync always re-reads the server.
+    webdav.walk_cache_enable(true)
     local chain_finished = false
     local function finish_chain()
         if chain_finished then return end
         chain_finished = true
+        webdav.walk_cache_enable(false)
         triggers.release_sync_lock()
         if chain_stats.books or chain_stats.progress then
             -- Manual chain: always report. Success = compact toast,
@@ -790,9 +813,15 @@ function WebDAVSync:doProgressSync(opts)
                 -- call — a chained caller's silent_mode/chain_stats can
                 -- no longer be dropped across the radio round-trip.
                 UIManager:show(InfoMessage:new{
-                    text = _("Turning on WiFi…"),
+                    text = _("Turning on WiFi… this can take ~10 s"),
                     timeout = 2,
                 })
+                -- KOReader's turnOnWifi blocks the main loop for the whole
+                -- radio bring-up (~10 s: association + DHCP). Without this
+                -- synchronous paint the notice would never reach the screen
+                -- before the freeze — the message is what tells the user
+                -- WHY the device is momentarily stuck.
+                pcall(function() UIManager:forceRePaint() end)
                 bg.await(function(wifi_done) NetworkMgr:turnOnWifi(wifi_done) end)
             end
             local username = settings.get("username", "")
@@ -805,7 +834,7 @@ function WebDAVSync:doProgressSync(opts)
                 local_folder = local_folder,
             }
             runner.run_planned(
-                function(c) return sync.plan_progress(c.server_url, c.username, c.password, c.local_folder) end,
+                function(c) return sync.plan_progress(c.server_url, c.username, c.password, c.local_folder, c._on_dir) end,
                 ctx,
                 {
                     silent_mode = silent_mode,
@@ -818,6 +847,7 @@ function WebDAVSync:doProgressSync(opts)
                     open_document_path = open_document_path,
                     on_done = job_done,
                     toast = toast,
+                    show_progress = manual,
                     log_done = function(stats)
                         logger.info(string.format(
                             "webdav_autosync: progress sync done downloaded=%d uploaded=%d unchanged=%d baselined=%d conflicts_skipped=%d failed=%d",

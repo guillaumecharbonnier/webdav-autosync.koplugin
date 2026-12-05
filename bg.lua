@@ -47,6 +47,29 @@ if not socket_ok then socket = nil end
 
 local POLL_INTERVAL = 0.025 -- s between resumes of a socket-blocked job
 
+-- Adaptive pacing. UIManager dispatches ONE pending input event per loop
+-- iteration, so while the loop is saturated (crengine PDF hint chunks,
+-- cover generation, big repaints) every socket cycle we run pushes the
+-- user's queued taps one iteration further back. The 12/05 crash.log
+-- proved the UX cost: opening a PDF while a chain walked the server made
+-- page-turn button presses wait ~13 s (event-timestamp vs log-timestamp).
+-- A tick that lands far behind its own deadline is exactly the signal
+-- that the loop is saturated: step aside (skip the resume) and slow the
+-- cadence until ticks land on time again. Idle or file-manager loops
+-- never trip this — the same walks showed 0 input lag there.
+local LATE_BACKOFF_THRESHOLD = 0.15 -- s of overshoot that counts as "busy loop"
+local LATE_BACKOFF_MAX = 0.25       -- never slow the cadence beyond this
+
+local clock_now
+if socket and socket.gettime then
+    clock_now = socket.gettime
+else
+    -- No LuaSocket => no async transport anyway; ticks are rare and the
+    -- blocking path runs inside one resume regardless. Second-granularity
+    -- lateness only makes us more conservative.
+    clock_now = os.time
+end
+
 local SOCKET = "SOCKET"
 local WAIT = "WAIT"
 
@@ -92,6 +115,42 @@ function bg.on_job_end(fn)
     on_job_end_fn = fn
 end
 
+-- ---------- main-loop probe (field forensics, 12/05 round 3) ----------
+-- The round-3 log proved the FM's input events sit in the kernel queue
+-- (kernel stamps lag the log by up to 14 s) while OUR ticks keep firing
+-- and toasts keep painting — i.e. UIManager's frame loop runs but never
+-- reaches Input:waitEvent, or waitEvent does not return them. UIManager's
+-- only path that can skip input for seconds is its `repeat _checkTasks
+-- until not _task_queue_dirty` loop: a self-rescheduling due task starves
+-- the poll forever while timers keep running. Whether that is what
+-- happens HERE (and which queue is jammed) is decided by this probe:
+-- every ~40 job ticks (≈1 s) it logs the UIManager task-queue depth and
+-- how far the earliest task is from due, plus the Input gesture-timer
+-- queue. head_ms<=0 with a growing taskq while input starves == a task
+-- chain is starving the poll; a quiet queue == the loss is below
+-- UIManager (input layer), which changes the whole target. dbg-only, and
+-- fully pcall-guarded: a probe bug must never break the job it watches.
+local PROBE_EVERY_TICKS = 40
+local function loop_probe(c)
+    local ok, line = pcall(function()
+        local tq = UIManager._task_queue or {}
+        local head = tq[#tq] -- earliest task sits at the tail (descending queue)
+        local now = UIManager:getTime()
+        local head_ms = head and math.floor((head.time - now) / 1000) or -1
+        local ntimers, timer_ms = 0, -1
+        local ok_d, device = pcall(require, "device")
+        local inp = ok_d and device and device.input
+        if inp and inp.timer_callbacks and inp.timer_callbacks[1] then
+            ntimers = #inp.timer_callbacks
+            timer_ms = math.floor((inp.timer_callbacks[1].deadline - now) / 1000)
+        end
+        return string.format(
+            "webdav_autosync: loop_probe name=%s ticks=%d taskq=%d head_ms=%d input_timers=%d timer_ms=%d",
+            tostring(c.name), c.tick_count or 0, #tq, head_ms, ntimers, timer_ms)
+    end)
+    if ok then logger.dbg(line) end
+end
+
 --- Resume the job coroutine and route whatever it yields next.
 --- Every entry into the coroutine goes through here so the state
 --- machine has exactly one driver.
@@ -110,8 +169,36 @@ local function resume(co, ...)
     end
     if kind == SOCKET then
         local interval = a or POLL_INTERVAL
+        if c.pace_delay and c.pace_delay > interval then interval = c.pace_delay end
+        local due = clock_now() + interval
         UIManager:scheduleIn(interval, function()
-            if current == c then resume(co) end
+            if current ~= c then return end
+            c.tick_count = (c.tick_count or 0) + 1
+            if c.tick_count % PROBE_EVERY_TICKS == 0 then loop_probe(c) end
+            local late = clock_now() - due
+            if late > LATE_BACKOFF_THRESHOLD then
+                -- Saturated main loop: skip this cycle entirely and
+                -- double the cadence (bounded). The tap you were about
+                -- to displace is the one the user is pressing right now.
+                c.skipped_ticks = (c.skipped_ticks or 0) + 1
+                if late > (c.max_late or 0) then c.max_late = late end
+                local base = c.pace_delay or POLL_INTERVAL
+                c.pace_delay = math.min(math.max(base * 2, late), LATE_BACKOFF_MAX)
+                UIManager:scheduleIn(c.pace_delay, function()
+                    if current == c then resume(co) end
+                end)
+                return
+            end
+            if c.pace_delay then
+                -- Loop recovered (or is mildly busy): decay back to the
+                -- fast cadence after two clean ticks.
+                if late < LATE_BACKOFF_THRESHOLD / 3 then
+                    c.pace_delay = nil
+                else
+                    c.pace_delay = POLL_INTERVAL
+                end
+            end
+            resume(co)
         end)
     elseif kind == WAIT then
         -- parked on a UI callback / timer; nothing to schedule.
@@ -124,6 +211,13 @@ finish = function(c, err)
     if not c or c.finished then return end
     c.finished = true
     if current == c then current = nil end
+    if c.skipped_ticks and c.skipped_ticks > 0 then
+        -- Field diagnostic: proof the job yielded the main loop to
+        -- document loading / UI work, and how congested it was.
+        logger.info(string.format(
+            "webdav_autosync: bg job pacing name=%s skipped_ticks=%d max_late=%dms",
+            tostring(c.name), c.skipped_ticks, math.floor((c.max_late or 0) * 1000)))
+    end
     if on_job_end_fn then
         local ok_e, err_e = pcall(on_job_end_fn)
         if not ok_e then
