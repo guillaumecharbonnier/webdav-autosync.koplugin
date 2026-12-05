@@ -17,10 +17,11 @@ local now = 0
 local sched = {}
 local shown, closed = {}, {}
 
+local repaints = 0
 package.loaded["ui/uimanager"] = {
     show = function(_, w) table.insert(shown, w) end,
     close = function(_, w) table.insert(closed, w) end,
-    forceRePaint = function() end,
+    forceRePaint = function() repaints = repaints + 1 end,
     broadcastEvent = function() end,
     nextTick = function(_, f) f() end,
     scheduleIn = function(_, secs, f) table.insert(sched, { at = now + (secs or 0), fn = f }) end,
@@ -195,6 +196,27 @@ for _, w in ipairs(shown) do
 end
 check("note: the 2 s 'started' InfoMessage is replaced, not doubled", no_started_infomsg)
 check("note: planner dir hook fired (3 dirs counted)", dirs_seen == 3, tostring(dirs_seen))
+
+-- The tap-time paint rule: the banner must appear BEFORE any planner
+-- work (a slow first request must never gate the first frame). A planner
+-- that never calls _on_dir at all still gets exactly one forced paint.
+reset_ui()
+local rp_before = repaints
+bg.spawn("start-paint", function()
+    runner.run_planned(function()
+        return { actions = { to_download = {}, to_upload = {}, conflicts = {}, deletions = {} },
+                 local_folder = "/d" }
+    end,
+        { server_url = "https://x/dav", username = "u", password = "p", local_folder = "/d" },
+        { show_progress = true, silent_mode = true,
+          plan_failure_label = "progress sync", on_done = function() end })
+end)
+local start_notifs = 0
+for _, w in ipairs(shown) do if w.class == "Notification" then start_notifs = start_notifs + 1 end end
+check("note: painted at job start even when the planner reports no dirs",
+    start_notifs == 1, tostring(start_notifs))
+check("note: every paint flushes synchronously (forceRePaint)",
+    repaints > rp_before, string.format("%d>%d", repaints, rp_before))
 
 -- show_progress off (auto runs): no Notification may appear at all.
 reset_ui()

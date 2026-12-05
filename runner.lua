@@ -88,7 +88,12 @@ ProgressNote.__index = ProgressNote
 
 function ProgressNote.new(title)
     local ok_n, Notification = pcall(require, "ui/widget/notification")
-    if not ok_n or not Notification then return nil end
+    if not ok_n or not Notification then
+        logger.warn("webdav_autosync: progress note disabled reason=widget-require-failed err="
+            .. tostring(Notification))
+        return nil
+    end
+    logger.dbg("webdav_autosync: progress note armed title=" .. tostring(title))
     return setmetatable({
         Notification = Notification,
         title = title,
@@ -106,12 +111,43 @@ function ProgressNote:_paint(text, force)
     local now = os.time()
     if not force and (now - self.last_paint) < 2 then return end
     self.last_paint = now
-    local ok = pcall(function()
-        if self.shown then UIManager:close(self.shown) end
+    -- Field rule: every attempt is logged. The 12/05 round-2 boot showed
+    -- ZERO repaints for this banner during a 13 s walk — no exception, no
+    -- toast — so a silently-skipped or silently-failed paint must never be
+    -- a mystery again. dbg = visible every paint on a debug device; the
+    -- warn names the exact widget error if one path ever dies.
+    logger.dbg("webdav_autosync: progress note paint text=" .. tostring(text))
+    local ok, err = pcall(function()
+        if self.shown then
+            -- A toast auto-closes on any user input, so close may legally
+            -- race us; a failure here must not kill the banner.
+            pcall(function() UIManager:close(self.shown) end)
+            self.shown = nil
+        end
         self.shown = self.Notification:new{ text = text, timeout = false }
         UIManager:show(self.shown)
+        -- Synchronous flush. A plain show() only queues a repaint, and the
+        -- queue is flushed when the main loop returns — which can be MANY
+        -- seconds later, because the very next thing this coroutine does is
+        -- usually a blocking call (LuaSocket resolves the hostname inside
+        -- the connect; getaddrinfo cannot be made non-blocking). Paint
+        -- NOW, while the main loop is still responsive. Own pcall: a paint
+        -- flush surprise must not kill a notification that is on screen.
+        pcall(function() UIManager:forceRePaint() end)
     end)
-    if not ok then self.dead = true end
+    if not ok then
+        self.dead = true
+        logger.warn("webdav_autosync: progress note disabled reason=paint-failed err="
+            .. tostring(err))
+    end
+end
+
+-- Paint at job start, BEFORE the first network call — "paint at the first
+-- server reply" is precisely what made the banner arrive ~12 s late in
+-- the field: everything before the first PROPFIND (radio state, DNS, TLS)
+-- runs inside one main-loop tick, and a slow step there freezes the frame.
+function ProgressNote:start()
+    self:_paint(self.title, true)
 end
 
 function ProgressNote:dir()
@@ -806,7 +842,13 @@ local function run_one_way(ctx)
     local syncing_msg
     local note
     if ctx.show_progress then note = ProgressNote.new(_("Syncing…")) end
-    if note then ctx._on_dir = function() note:dir() end end
+    if note then
+        ctx._on_dir = function() note:dir() end
+        -- First paint at tap time, before any network call — never "at the
+        -- first server reply" (that made the banner arrive after the whole
+        -- walk in the 12/05 field round 2).
+        note:start()
+    end
     if not silent_mode and not note then
         -- Auto-dismissing "started" toast — the old modal InfoMessage +
         -- forceRePaint was the freeze the background engine removes.
@@ -897,7 +939,13 @@ local function run_planned(plan_fn, ctx, opts)
     local syncing_msg
     local note
     if opts.show_progress then note = ProgressNote.new(syncing_text) end
-    if note then ctx._on_dir = function() note:dir() end end
+    if note then
+        ctx._on_dir = function() note:dir() end
+        -- First paint at tap time, before any network call — never "at the
+        -- first server reply" (that made the banner arrive after the whole
+        -- walk in the 12/05 field round 2).
+        note:start()
+    end
     if not silent_mode and not note then
         syncing_msg = InfoMessage:new{ text = syncing_text, timeout = 2 }
         UIManager:show(syncing_msg)
