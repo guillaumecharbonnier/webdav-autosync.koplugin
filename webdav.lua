@@ -227,17 +227,30 @@ local ASYNC_CHUNK = 64 * 1024       -- read granularity; bounds the prefix buffe
 --   * a connection is parked only after a FULLY framed response (CL or
 --     chunked consumed to the end, or bodiless 204/304), no server
 --     "Connection: close", and only when the sink took every byte;
---   * reuse begins with a zero-timeout PEEK: a live idle keep-alive
---     socket reports would-block; a FIN ("closed") or unsolicited data
---     means the server hung up / the stream desynced -> retry the
---     request ONCE on a fresh connection. Nothing was sent yet at that
---     point, so a replay can never duplicate anything server-side;
+--   * reuse is BLIND — never probed with a read first. KOReader's
+--     luasec receive(n) WAITS FOR A FULL BYTE: a pre-send receive(1)
+--     "liveness peek" on an idle socket blocked ~75 s until the edge's
+--     keepalive FIN arrived, stalling EVERY pooled request for over a
+--     minute in the field (1.12.0 crash.log: request gaps of exactly
+--     75 s, 75 s, 75 s, ... then plan failures once the flaky radio
+--     finally died). Dead sockets are instead discovered by the
+--     request itself: a REUSED connection that fails before any
+--     status byte arrives (RST on first write, or nothing readable)
+--     returns the STALE sentinel and the wrapper replays the request
+--     once on a fresh connection. Safe for every verb we issue —
+--     PROPFIND/GET are pure, PUT replays identical bytes, MKCOL-405
+--     and DELETE-404 count as success — and invisible to the caller;
+--   * an idle connection older than POOL_MAX_IDLE seconds is dropped
+--     rather than reused (nginx-family keepalive_timeout is typically
+--     60-75 s; 50 s stays under it, so a reuse after a long park
+--     reconnects instead of gambling on a FIN race);
 --   * the pool never outlives the live job (bg.on_job_end closes it):
 --     between jobs the radio can die without any FIN, and a job-tied
 --     pool makes stale-cross-job sockets structurally impossible.
 -- Blocking-path requests (outside jobs) are untouched: socket.http
 -- keeps closing per request, exactly as before.
-local pool = nil   -- { key = "scheme|host|port", sock = <connected> }
+local POOL_MAX_IDLE = 50            -- s; below typical keepalive_timeout
+local pool = nil   -- { key, sock, parked_at }
 
 local STALE = "\1keep-alive-stale"  -- run() sentinel; consumed by the wrapper
 
@@ -253,18 +266,20 @@ if bg and bg.on_job_end then bg.on_job_end(pool_close) end
 --- One non-blocking exchange on a FRESH or POOLED connection. Takes the
 --- URL already parsed (see the do_request_async wrapper below for the
 --- contract). `pooled_ok` allows grabbing the keep-alive connection for
---- `key`; returns the STALE sentinel instead if that pooled socket turns
---- out dead (the wrapper then reruns with pooled_ok=false).
+--- `key`; a pooled connection that fails before any status byte arrives
+--- returns the STALE sentinel (the wrapper then reruns with
+--- pooled_ok=false — a safe replay, see the pool rules above).
 local function attempt(label, request, key, scheme, host, port, path, method,
                        block, pooled_ok)
     local sock
     local reused = false
-    if pooled_ok and pool and pool.key == key then
+    if pooled_ok and pool and pool.key == key
+            and socket.gettime() - (pool.parked_at or 0) <= POOL_MAX_IDLE then
         sock = pool.sock
         pool = nil
         reused = true
     else
-        if pool then pool_close() end -- parked socket for another endpoint
+        if pool then pool_close() end -- other endpoint, or too idle to risk
         sock = socket.tcp()
         if not sock then error("socket.tcp() failed") end
         sock:settimeout(0)
@@ -435,19 +450,6 @@ local function attempt(label, request, key, scheme, host, port, path, method,
                 end
                 note_progress()
             end
-        else
-            -- Reused keep-alive socket: zero-timeout PEEK before sending
-            -- anything. would-block (nil + timeout/wantread/wantwrite) is
-            -- the healthy answer; a FIN ("closed") or unsolicited data
-            -- means the server hung up or the stream desynced -> STALE,
-            -- and the wrapper redoes the request on a fresh connection
-            -- (nothing was sent yet, so a replay cannot duplicate).
-            local d, perr = sock:receive(1)
-            if d ~= nil or perr == "closed" then
-                close_sock()
-                return STALE
-            end
-            note_progress()
         end
 
         -- Request head. Header keys arrive as the caller spelled them
@@ -470,7 +472,15 @@ local function attempt(label, request, key, scheme, host, port, path, method,
             table.insert(lines, tostring(k) .. ": " .. tostring(v))
         end
         local head_ok, head_err = a_send(table.concat(lines, "\r\n") .. "\r\n\r\n")
-        if not head_ok then close_sock(); return head_err end
+        if not head_ok then
+            close_sock()
+            -- RST on the first write of a REUSED connection is the normal
+            -- signature of a socket the server closed while idle: nothing
+            -- reached it (TLS records were discarded), so a fresh replay
+            -- is safe -> STALE, not a user-visible failure.
+            if reused then return STALE end
+            return head_err
+        end
 
         -- Request body via the ltn12 source, if any. A send failure
         -- mid-body (server hung up early on e.g. 401) ends the body and
@@ -494,7 +504,14 @@ local function attempt(label, request, key, scheme, host, port, path, method,
 
         -- Response head.
         local status_line, lerr = a_line()
-        if not status_line then close_sock(); return lerr end
+        if not status_line then
+            close_sock()
+            -- A reused connection that yields no status line at all never
+            -- carried a request the server answered (it was gone before
+            -- or during the write): replay once on a fresh connection.
+            if reused then return STALE end
+            return lerr
+        end
         local code = tonumber(tostring(status_line):match("^HTTP/%d%.%d%s+(%d%d%d)"))
         local reason = tostring(status_line):match("^HTTP/%d%.%d%s+%d%d%d%s*(.*)$") or ""
         local headers = {}
@@ -563,7 +580,7 @@ local function attempt(label, request, key, scheme, host, port, path, method,
         end
         finish_sink()
         if reusable and code and not sink_failed then
-            pool = { key = key, sock = sock }
+            pool = { key = key, sock = sock, parked_at = socket.gettime() }
             pooled_out = true
         else
             close_sock()
