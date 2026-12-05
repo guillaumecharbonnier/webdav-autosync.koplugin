@@ -125,4 +125,47 @@ log = {}
 local all4, c4 = webdav.list_all(base4, "u", "p")
 check("empty: returns success with 0 entries", all4 and #all4 == 0, all4 and tostring(#all4) or "nil " .. tostring(c4))
 
+-- ---- Scenario 5: XML-escaped ampersands in hrefs ----------------------------
+-- Real device regression: an nginx-based server percent-encodes hrefs but
+-- escapes a bare `&` as the XML entity &amp; instead of %26. A file named
+-- "Abel & Bellina ...pdf" parsed without entity unescaping became
+-- "Abel &amp; Bellina ...pdf" -> GET 404 on EVERY sync (permanent failed=1).
+scenario_fn = function(url, depth)
+    scenario_body = ms(
+        resp("/dav/elynn", true),
+        resp("/dav/elynn/Abel%20&amp;%20Bellina%20font%20des%20crepes.pdf"),
+        resp("/dav/elynn/Numeric&#38;Sharp.pdf"),
+        resp("/dav/elynn/Literal%2520percent.pdf"),   -- filename literally "Literal%20percent.pdf"
+        resp("/dav/elynn/x&amp;foo;.pdf"))            -- &amp; -> & and NO rescan of the result
+    return 207
+end
+log = {}
+local all6 = webdav.list_all("https://davext.example.net/dav/elynn", "u", "p")
+local by_name = {}
+for _, e in ipairs(all6 or {}) do by_name[e.path:match("[^/]+$") or e.path] = e end
+check("entities: named &amp; decodes to &",
+    by_name["Abel & Bellina font des crepes.pdf"] ~= nil,
+    table.concat((function() local t = {} for k in pairs(by_name) do t[#t + 1] = k end return t end)(), " | "))
+check("entities: numeric &#38; decodes to &", by_name["Numeric&Sharp.pdf"] ~= nil)
+check("entities: percent literal NOT double-decoded", by_name["Literal%20percent.pdf"] ~= nil)
+check("entities: replacement does not cascade (&amp;foo; -> &foo;)",
+    by_name["x&foo;.pdf"] ~= nil)
+local amp6 = by_name["Abel & Bellina font des crepes.pdf"]
+check("entities: href_raw keeps wire encoding with entities unescaped",
+    amp6 and amp6.href_raw == "/dav/elynn/Abel%20&%20Bellina%20font%20des%20crepes.pdf",
+    amp6 and tostring(amp6.href_raw))
+
+-- The parsed path must also round-trip into a properly percent-ENCODED
+-- request line on download (& -> %26, never a literal &amp;).
+local get_url
+scenario_fn = function(url, depth) get_url = url; scenario_body = "x"; return 200 end
+local ok_dl = webdav.download_file(
+    "https://davext.example.net/dav/elynn/Abel & Bellina font des crepes.pdf",
+    "/tmp/opencode/dav-entities-test.pdf", "u", "p")
+check("entities: download request line percent-encodes & and spaces",
+    ok_dl and get_url and get_url:find("Abel%20%26%20Bellina%20font%20des%20crepes.pdf", 1, true) ~= nil
+        and not get_url:find("&amp;", 1, true),
+    tostring(get_url))
+os.remove("/tmp/opencode/dav-entities-test.pdf")
+
 os.exit(failures == 0 and 0 or 1)

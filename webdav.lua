@@ -100,22 +100,49 @@ local function parse_http_date(s)
     return nil
 end
 
+--- Unescape XML entities in element text. Some servers percent-encode
+--- everything in a href EXCEPT the bare `&`: a file named `A & B.pdf`
+--- comes back as `<D:href>.../A%20&amp;%20B.pdf</D:href>` — the ampersand
+--- is XML-escaped rather than written as `%26`. Without this pass the
+--- parsed filename keeps the literal `&amp;`, which matches nothing on
+--- the server: the download 404s on every sync (real device case: one
+--- permanent failed=1 per books sync for a title containing "&"), and the
+--- entry never matches its local counterpart. Entities are expanded
+--- BEFORE percent-decoding so a filename containing a literal `%xx`
+--- sequence (server-encoded as `%25xx`) can't fake an escape.
+local XML_ENTS = { amp = "&", lt = "<", gt = ">", quot = '"', apos = "'" }
+local function xml_unescape(s)
+    return (s:gsub("&(#?%w+);", function(ent)
+        if ent:sub(1, 1) ~= "#" then
+            return XML_ENTS[ent:lower()] -- nil => unknown entity, kept verbatim
+        end
+        local num = ent:sub(2)
+        local n
+        if num:sub(1, 1):lower() == "x" then n = tonumber(num:sub(2), 16)
+        else n = tonumber(num, 10) end
+        if n and n >= 1 and n <= 255 then return string.char(n) end
+        -- nil => leave the original text untouched
+    end))
+end
+
 --- Parse PROPFIND XML response into list of { href, href_raw, is_collection,
 --- path, etag, mtime }. Accept any namespace prefix like WebDavApi
 --- (<*:response>, <*:href>, etc.).
 ---
---- `href_raw` is the wire-format href as the server returned it (percent-encoded);
---- `href` and `path` are the percent-DECODED forms used for filename matching
---- and local-path comparisons. Any code that issues a follow-up HTTP request
---- (e.g. PROPFIND on a child collection during recursion) MUST use `href_raw`,
---- since handing a decoded URL with literal spaces or other reserved chars
---- to socket.http produces a malformed request line that strict servers
---- (Koofr's HTTP frontend, for instance) reject with 400 Bad Request.
+--- `href_raw` is the wire-format href XML-unescapeDED (percent-encoding
+--- intact — see xml_unescape); `href` and `path` are the percent-DECODED
+--- forms used for filename matching and local-path comparisons. Any code
+--- that issues a follow-up HTTP request (e.g. PROPFIND on a child
+--- collection during recursion) MUST use `href_raw`, since handing a
+--- decoded URL with literal spaces or other reserved chars to
+--- socket.http produces a malformed request line that strict servers
+--- (some hosted providers, for instance) reject with 400 Bad Request.
 local function parse_propfind_response(body)
     local list = {}
     for block in (body or ""):gmatch("<[^:]*:response[^>]*>.-</[^:]*:response>") do
-        local href_raw = block:match("<[^:]*:href[^>]*>([^<]+)</[^:]*:href>")
-        if href_raw then
+        local href_wire = block:match("<[^:]*:href[^>]*>([^<]+)</[^:]*:href>")
+        if href_wire then
+            local href_raw = xml_unescape(href_wire)
             local href = href_raw:gsub("%%(%x%x)", function(x) return string.char(tonumber(x, 16)) end)
             local is_collection = not not block:match("<[^:]*:collection[^/]*/>")
             -- Normalize: remove server base and leading slashes for path
@@ -216,11 +243,15 @@ local function do_request_async(label, request)
     if scheme == "https" then
         local ok_ssl, ssl = pcall(require, "ssl")
         if not ok_ssl or not ssl then error("ssl module unavailable") end
-        local wrapped, werr = ssl.wrap(sock, {
-            mode = "client",
-            protocol = "all",
-            options = { "all", "no_sslv2", "no_sslv3" },
-        })
+        -- Deliberately minimal config. LuaSec >=1.0 (what KOReader ships)
+        -- HARD-REJECTS the old 0.x spellings — protocol="all" errors out
+        -- with "invalid protocol (all)" and would throw us onto the
+        -- blocking transport for the whole process. Omitting protocol
+        -- gives SSL auto-negotiation (TLS_method), and the legacy
+        -- options={ "all", "no_sslv2", "no_sslv3" } list is both obsolete
+        -- (OpenSSL 3 removed those methods) and equally subject to hard
+        -- rejection. Modern minimum TLS is enforced server-side anyway.
+        local wrapped, werr = ssl.wrap(sock, { mode = "client" })
         if not wrapped then error("ssl wrap failed: " .. tostring(werr)) end
         sock = wrapped
     end
@@ -481,15 +512,36 @@ end
 --- because a throw only happens before any sink byte was produced — a
 --- half-fed sink (file handle mid-write) can never be replayed, and the
 --- async path never throws once bytes started flowing.
+-- Tolerance for STRUCTURAL async failures (thrown, not returned): ONE
+-- throw already costs the user a fully blocking request — and with the
+-- engine pinned off, every later sync freezes the reader again (a real
+-- field regression: a LuaSec config throw on first use silently disabled
+-- backgrounding for days). So a single throw only reruns THIS request
+-- blocking; only ASYNC_THROW_LIMIT consecutive throws, with no async
+-- success in between, declare the engine broken for the process.
+local ASYNC_THROW_LIMIT = 3
+local async_throw_streak = 0
+local async_active_logged = false
+
 local function do_request(label, request, timeout_pair)
     if async_enabled() then
         local ok_a, a1, a2, a3 = pcall(do_request_async, label, request)
         if ok_a then
+            async_throw_streak = 0
+            if not async_active_logged then
+                async_active_logged = true
+                logger.info("webdav_autosync: async transport active")
+            end
             return a1, a2, a3
         end
+        async_throw_streak = async_throw_streak + 1
         logger.warn("webdav_autosync: async transport failed (" .. tostring(a1)
-            .. ") — falling back to blocking path")
-        if bg and bg.async_broken_mark then bg.async_broken_mark() end
+            .. ") streak=" .. async_throw_streak .. "/" .. ASYNC_THROW_LIMIT
+            .. " — falling back to blocking path")
+        if async_throw_streak >= ASYNC_THROW_LIMIT
+                and bg and bg.async_broken_mark then
+            bg.async_broken_mark()
+        end
     end
     if socketutil and socketutil.set_timeout then
         if timeout_pair then
