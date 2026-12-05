@@ -427,11 +427,31 @@ end
 
 -- ---------- library refresh ----------
 
+-- Current file-manager folder, or nil when it cannot be determined.
+-- Per-book cache invalidation is scoped to this folder: busting the
+-- cover/metadata cache of books the user cannot currently see only
+-- schedules a regeneration storm for whenever they next browse (the
+-- 12/05 field log showed full-screen cover-regen flashes every ~2 s
+-- while scrolling, caused by our own post-sync invalidation). Books in
+-- other folders refresh on navigation anyway — the file browser
+-- re-stats its rows on every folder visit.
+local function current_fm_folder()
+    local ok_fu, filemanagerutil = pcall(require, "apps/filemanager/filemanagerutil")
+    if not ok_fu or not filemanagerutil or not filemanagerutil.getCurrentFolder then return nil end
+    local ok_f, folder = pcall(filemanagerutil.getCurrentFolder)
+    if ok_f and type(folder) == "string" and folder ~= "" then
+        return folder:gsub("/+$", "")
+    end
+    return nil
+end
+
 local function notify_library_refresh(local_folder, downloaded_rels)
     if not downloaded_rels or #downloaded_rels == 0 then return end
     if type(local_folder) ~= "string" or local_folder == "" then return end
     local trimmed = local_folder:gsub("/+$", "")
+    local fm_folder = current_fm_folder()
     local seen = {}
+    local n_skipped = 0
     for _, rel in ipairs(downloaded_rels) do
         local book_path
         local stem, ext = rel:match("^(.+)%.sdr/metadata%.([^.]+)%.lua$")
@@ -442,13 +462,18 @@ local function notify_library_refresh(local_folder, downloaded_rels)
         end
         if book_path and not seen[book_path] then
             seen[book_path] = true
-            UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", book_path))
+            local dir = book_path:match("^(.*)/[^/]+$") or ""
+            if fm_folder == nil or dir == fm_folder then
+                UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", book_path))
+            else
+                n_skipped = n_skipped + 1
+            end
         end
     end
     local n = 0
     for _ in pairs(seen) do n = n + 1 end
-    logger.dbg(string.format("webdav_autosync: notify_library_refresh affected_books=%d total_rels=%d",
-            n, #downloaded_rels))
+    logger.dbg(string.format("webdav_autosync: notify_library_refresh affected_books=%d total_rels=%d scoped=%s invalidated=%d skipped=%d",
+            n, #downloaded_rels, tostring(fm_folder), n - n_skipped, n_skipped))
     UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
 end
 

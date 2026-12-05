@@ -22,7 +22,7 @@ package.loaded["ui/uimanager"] = {
     show = function(_, w) table.insert(shown, w) end,
     close = function(_, w) table.insert(closed, w) end,
     forceRePaint = function() repaints = repaints + 1 end,
-    broadcastEvent = function() end,
+    broadcastEvent = function(_, ev) table.insert(events, ev) end,
     nextTick = function(_, f) f() end,
     scheduleIn = function(_, secs, f) table.insert(sched, { at = now + (secs or 0), fn = f }) end,
 }
@@ -35,7 +35,8 @@ package.loaded["ui/widget/notification"] = { new = function(_, t)
     return { class = "Notification", text = t.text, timeout = t.timeout }
 end }
 package.loaded["ui/widget/buttondialogtitle"] = { new = function(_, t) return t end }
-package.loaded["ui/event"] = { new = function(_, name) return { name = name } end }
+local events = {}
+package.loaded["ui/event"] = { new = function(_, name, arg) return { name = name, arg = arg } end }
 package.loaded["logger"] = { dbg = function() end, info = function() end,
                              warn = function() end, error = function() end }
 package.loaded["gettext"] = setmetatable({}, { __call = function(_, s) return s end })
@@ -80,6 +81,11 @@ package.loaded["socket.http"] = { request = function(req)
     if req.sink and scenario_body then req.sink(scenario_body); req.sink(nil) end
     return 1, code, {}, "OK"
 end }
+
+local FM_DIR = nil -- mutable stand-in for the file manager's visible folder
+package.loaded["apps/filemanager/filemanagerutil"] = {
+    getCurrentFolder = function() return FM_DIR end,
+}
 
 local webdav = require("webdav")
 local bg = require("bg")
@@ -197,6 +203,24 @@ end
 check("note: the 2 s 'started' InfoMessage is replaced, not doubled", no_started_infomsg)
 check("note: planner dir hook fired (3 dirs counted)", dirs_seen == 3, tostring(dirs_seen))
 
+-- Same scenario, but watching the flush counter: the dir-hook paints must
+-- NOT re-force the screen (each flush costs an e-ink marker wait inside
+-- the main loop — round-3 lesson: that is pressure page turns need).
+reset_ui()
+local rp2_before = repaints
+bg.spawn("no-flush", function()
+    runner.run_planned(function(c)
+        for _ = 1, 8 do dirs_seen2 = (dirs_seen2 or 0) + 1; c._on_dir() end
+        return { actions = { to_download = {}, to_upload = {}, conflicts = {}, deletions = {} },
+                 local_folder = "/d" }
+    end,
+        { server_url = "https://x/dav", username = "u", password = "p", local_folder = "/d" },
+        { show_progress = true, silent_mode = true,
+          plan_failure_label = "progress sync", on_done = function() end })
+end)
+check("note: only the start paint force-flushes (dir paints go via the queue)",
+    repaints == rp2_before + 1, string.format("flushes=%d", repaints - rp2_before))
+
 -- The tap-time paint rule: the banner must appear BEFORE any planner
 -- work (a slow first request must never gate the first frame). A planner
 -- that never calls _on_dir at all still gets exactly one forced paint.
@@ -215,8 +239,9 @@ local start_notifs = 0
 for _, w in ipairs(shown) do if w.class == "Notification" then start_notifs = start_notifs + 1 end end
 check("note: painted at job start even when the planner reports no dirs",
     start_notifs == 1, tostring(start_notifs))
-check("note: every paint flushes synchronously (forceRePaint)",
-    repaints > rp_before, string.format("%d>%d", repaints, rp_before))
+local rp_after = repaints
+check("note: start paint flushes synchronously (only flush)",
+    rp_after == rp_before + 1, string.format("%d vs %d", rp_after, rp_before + 1))
 
 -- show_progress off (auto runs): no Notification may appear at all.
 reset_ui()
@@ -287,5 +312,28 @@ local w5 = webdav.list_all(CA, "u", "p")
 local props_5 = 0
 for _, l in ipairs(req_log) do if l:find("^PROPFIND") then props_5 = props_5 + 1 end end
 check("walk cache: disabled => plain walking is back", props_5 > props_4)
+
+-- ---- D: library refresh scope (cover-storm suppression) ---------------------
+local function invalidations()
+    local n = 0
+    for _, e in ipairs(events) do if e.name == "InvalidateMetadataCache" then n = n + 1 end end
+    return n
+end
+events = {}
+FM_DIR = "/dl/kopencode"
+runner.notify_library_refresh("/dl", {
+    "kopencode/a.epub",             -- book IN the visible folder -> invalidate
+    "kobo-dev/crash.log",           -- elsewhere -> no cover-regen trigger
+    "notes.sdr/metadata.epub.lua",  -- sidecar of /dl/notes.epub -> elsewhere
+})
+check("library refresh: per-book invalidation scoped to the visible folder",
+    invalidations() == 1, tostring(invalidations()))
+check("library refresh: global BookMetadataChanged still broadcast",
+    events[#events] and events[#events].name == "BookMetadataChanged")
+events = {}
+FM_DIR = nil  -- folder unknown (harness/edge context) -> legacy unscoped behavior
+runner.notify_library_refresh("/dl", { "kopencode/a.epub", "kobo-dev/crash.log" })
+check("library refresh: unknown folder falls back to full invalidation",
+    invalidations() == 2, tostring(invalidations()))
 
 os.exit(failures == 0 and 0 or 1)

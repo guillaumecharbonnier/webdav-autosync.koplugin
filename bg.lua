@@ -47,6 +47,29 @@ if not socket_ok then socket = nil end
 
 local POLL_INTERVAL = 0.025 -- s between resumes of a socket-blocked job
 
+-- Adaptive pacing. UIManager dispatches ONE pending input event per loop
+-- iteration, so while the loop is saturated (crengine PDF hint chunks,
+-- cover generation, big repaints) every socket cycle we run pushes the
+-- user's queued taps one iteration further back. The 12/05 crash.log
+-- proved the UX cost: opening a PDF while a chain walked the server made
+-- page-turn button presses wait ~13 s (event-timestamp vs log-timestamp).
+-- A tick that lands far behind its own deadline is exactly the signal
+-- that the loop is saturated: step aside (skip the resume) and slow the
+-- cadence until ticks land on time again. Idle or file-manager loops
+-- never trip this — the same walks showed 0 input lag there.
+local LATE_BACKOFF_THRESHOLD = 0.15 -- s of overshoot that counts as "busy loop"
+local LATE_BACKOFF_MAX = 0.25       -- never slow the cadence beyond this
+
+local clock_now
+if socket and socket.gettime then
+    clock_now = socket.gettime
+else
+    -- No LuaSocket => no async transport anyway; ticks are rare and the
+    -- blocking path runs inside one resume regardless. Second-granularity
+    -- lateness only makes us more conservative.
+    clock_now = os.time
+end
+
 local SOCKET = "SOCKET"
 local WAIT = "WAIT"
 
@@ -110,8 +133,34 @@ local function resume(co, ...)
     end
     if kind == SOCKET then
         local interval = a or POLL_INTERVAL
+        if c.pace_delay and c.pace_delay > interval then interval = c.pace_delay end
+        local due = clock_now() + interval
         UIManager:scheduleIn(interval, function()
-            if current == c then resume(co) end
+            if current ~= c then return end
+            local late = clock_now() - due
+            if late > LATE_BACKOFF_THRESHOLD then
+                -- Saturated main loop: skip this cycle entirely and
+                -- double the cadence (bounded). The tap you were about
+                -- to displace is the one the user is pressing right now.
+                c.skipped_ticks = (c.skipped_ticks or 0) + 1
+                if late > (c.max_late or 0) then c.max_late = late end
+                local base = c.pace_delay or POLL_INTERVAL
+                c.pace_delay = math.min(math.max(base * 2, late), LATE_BACKOFF_MAX)
+                UIManager:scheduleIn(c.pace_delay, function()
+                    if current == c then resume(co) end
+                end)
+                return
+            end
+            if c.pace_delay then
+                -- Loop recovered (or is mildly busy): decay back to the
+                -- fast cadence after two clean ticks.
+                if late < LATE_BACKOFF_THRESHOLD / 3 then
+                    c.pace_delay = nil
+                else
+                    c.pace_delay = POLL_INTERVAL
+                end
+            end
+            resume(co)
         end)
     elseif kind == WAIT then
         -- parked on a UI callback / timer; nothing to schedule.
@@ -124,6 +173,13 @@ finish = function(c, err)
     if not c or c.finished then return end
     c.finished = true
     if current == c then current = nil end
+    if c.skipped_ticks and c.skipped_ticks > 0 then
+        -- Field diagnostic: proof the job yielded the main loop to
+        -- document loading / UI work, and how congested it was.
+        logger.info(string.format(
+            "webdav_autosync: bg job pacing name=%s skipped_ticks=%d max_late=%dms",
+            tostring(c.name), c.skipped_ticks, math.floor((c.max_late or 0) * 1000)))
+    end
     if on_job_end_fn then
         local ok_e, err_e = pcall(on_job_end_fn)
         if not ok_e then
