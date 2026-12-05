@@ -83,15 +83,6 @@ end
 
 local finish -- forward decl (resume -> finish)
 
--- Optional job-end listener (webdav.lua parks/keeps a keep-alive
--- socket across requests; it must not outlive the job, where Wi-Fi
--- may drop or suspend with a dead socket held). Set once by the
--- consumer; called from finish() before on_finish runs.
-local on_job_end_fn = nil
-function bg.on_job_end(fn)
-    on_job_end_fn = fn
-end
-
 --- Resume the job coroutine and route whatever it yields next.
 --- Every entry into the coroutine goes through here so the state
 --- machine has exactly one driver.
@@ -124,12 +115,6 @@ finish = function(c, err)
     if not c or c.finished then return end
     c.finished = true
     if current == c then current = nil end
-    if on_job_end_fn then
-        local ok_e, err_e = pcall(on_job_end_fn)
-        if not ok_e then
-            logger.warn("webdav_autosync: bg on_job_end failed: " .. tostring(err_e))
-        end
-    end
     if err then
         logger.warn("webdav_autosync: bg job failed name=" .. tostring(c.name)
             .. " err=" .. tostring(err))
