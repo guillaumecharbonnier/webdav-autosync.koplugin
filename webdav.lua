@@ -429,15 +429,17 @@ local function do_request_async(label, request)
         -- absence) is what the caller hears about, like on the blocking
         -- path. Source-side read errors are swallowed for the same
         -- reason: one final read of a half-closed file must not mask a
-        -- real server answer.
+        -- real server answer. NOTE the ltn12 contract: a source IS the
+        -- chunk producer — each source() call returns the next chunk,
+        -- nil at EOF (that is what ltn12.pump.all / socket.http do).
+        -- Calling source() once and then calling its RESULT was a real
+        -- device failure ("attempt to call local 'read'"): with real
+        -- ltn12 the first call returns the body STRING.
         if request.source then
-            local read = request.source()
-            if read then
-                while true do
-                    local chunk = read()
-                    if chunk == nil then break end
-                    if chunk ~= "" and not a_send(chunk) then break end
-                end
+            while true do
+                local chunk = request.source()
+                if chunk == nil then break end
+                if chunk ~= "" and not a_send(chunk) then break end
             end
         end
 

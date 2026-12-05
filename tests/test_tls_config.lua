@@ -18,6 +18,7 @@ package.path = (arg[0]:match("^(.*)/[^/]+$") or ".") .. "/../?.lua;" .. package.
 
 local seq = {}
 local last_cfg = nil
+local sent_bytes = ""
 local ssl_enabled = true
 local sys_ca = "/koreader/data/ca-bundle.crt"
 local hostcheck_ok = true
@@ -38,7 +39,7 @@ end
 local function make_wrapped()
     local w = {}
     function w:dohandshake() seq[#seq + 1] = "handshake"; return 1 end
-    function w:send(d) seq[#seq + 1] = "send"; return #d end
+    function w:send(d) seq[#seq + 1] = "send"; sent_bytes = sent_bytes .. d; return #d end
     function w:receive()
         resp_i = resp_i + 1
         return RESP[resp_i]
@@ -55,16 +56,16 @@ local function make_wrapped()
 end
 
 package.loaded["ltn12"] = {
-    -- Real ltn12 convention: a SOURCE is called once and returns a FILTER
-    -- that yields the chunks (this is what socket.http drives).
+    -- REAL ltn12 convention (validated against the v1.11.2 field crash):
+    -- a source IS the chunk producer; each call returns the next chunk,
+    -- nil at EOF. (An earlier stub wrongly made source() RETURN a filter
+    -- and masked a production bug: "attempt to call local 'read'" on
+    -- every PROPFIND, disabled async on-device 12/05 09:19.)
     source = { string = function(s)
+        local pending = true
         return function()
-            local sent = false
-            return function()
-                if sent then return nil end
-                sent = true
-                return s
-            end
+            if pending then pending = false return s end
+            return nil
         end
     end },
     sink = { table = function(t)
@@ -106,7 +107,7 @@ local function check(name, cond, extra)
 end
 
 local function do_propfind()
-    seq, last_cfg, resp_i = {}, nil, 0
+    seq, last_cfg, resp_i, sent_bytes = {}, nil, 0, ""
     local out
     bg.spawn("tls", function()
         out = { webdav.list_one("https://dav.example.net/dav/x", "u", "p") }
@@ -118,6 +119,10 @@ end
 local out = do_propfind()
 check("happy: request completed via async (207)", out and out[1] ~= nil,
     out and (tostring(out[1]) .. " / " .. tostring(out[2]) .. " / " .. tostring(out[3])))
+check("body: PROPFIND XML actually sent on the wire (ltn12 producer contract)",
+    sent_bytes:find("<%?xml", 1) ~= nil and sent_bytes:find("\r\n\r\n", 1, true) ~= nil
+    and sent_bytes:find("propfind", 1, true) ~= nil,
+    string.format("%d bytes: %q", #sent_bytes, sent_bytes:sub(1, 120)))
 check("order: connect BEFORE wrap (ssl.https sequence)",
     (function()
         local ci, wi = nil, nil
