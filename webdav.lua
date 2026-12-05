@@ -219,27 +219,56 @@ end
 local ASYNC_BLOCK_TIMEOUT = 30      -- s of total silence before giving up
 local ASYNC_CHUNK = 64 * 1024       -- read granularity; bounds the prefix buffer
 
---- One non-blocking HTTP exchange. `request` uses the same table shape
---- socket.http.request accepts (url, method, headers, source, sink,
---- user, password). Throws on *structural* failures (our own bug or an
---- API surprise) so do_request can permanently fall back to the
---- blocking transport; ordinary network outcomes are RETURNED as values
---- like on the blocking path.
---- Returns code, headers, status — the blocking path's triple.
-local function do_request_async(label, request)
-    local url = request.url
-    local scheme, hostport, rest = url:match("^(https?)://([^/%?]+)(.*)$")
-    if not scheme then error("cannot parse url: " .. tostring(url)) end
-    local host = hostport:match("^(.*)@[^@]*$") or hostport:gsub(":%d+$", "")
-    local port = tonumber(hostport:match(":(%d+)$")) or (scheme == "https" and 443 or 80)
-    local path = rest
-    if path == "" then path = "/" end
-    local method = request.method or "GET"
-    local block = request._async_block or ASYNC_BLOCK_TIMEOUT
+-- ---- keep-alive (async transport only) -------------------------------------
+-- One idle-connection cache. A full-library sync fires hundreds of
+-- requests at ONE host and every fresh TLS handshake to the far edge
+-- costs real wall-clock; ssl.https's per-request "Connection: close"
+-- was pure waste. Rules:
+--   * a connection is parked only after a FULLY framed response (CL or
+--     chunked consumed to the end, or bodiless 204/304), no server
+--     "Connection: close", and only when the sink took every byte;
+--   * reuse begins with a zero-timeout PEEK: a live idle keep-alive
+--     socket reports would-block; a FIN ("closed") or unsolicited data
+--     means the server hung up / the stream desynced -> retry the
+--     request ONCE on a fresh connection. Nothing was sent yet at that
+--     point, so a replay can never duplicate anything server-side;
+--   * the pool never outlives the live job (bg.on_job_end closes it):
+--     between jobs the radio can die without any FIN, and a job-tied
+--     pool makes stale-cross-job sockets structurally impossible.
+-- Blocking-path requests (outside jobs) are untouched: socket.http
+-- keeps closing per request, exactly as before.
+local pool = nil   -- { key = "scheme|host|port", sock = <connected> }
 
-    local sock = socket.tcp()
-    if not sock then error("socket.tcp() failed") end
-    sock:settimeout(0)
+local STALE = "\1keep-alive-stale"  -- run() sentinel; consumed by the wrapper
+
+local function pool_close()
+    if pool and pool.sock then
+        pcall(function() pool.sock:close() end)
+    end
+    pool = nil
+end
+
+if bg and bg.on_job_end then bg.on_job_end(pool_close) end
+
+--- One non-blocking exchange on a FRESH or POOLED connection. Takes the
+--- URL already parsed (see the do_request_async wrapper below for the
+--- contract). `pooled_ok` allows grabbing the keep-alive connection for
+--- `key`; returns the STALE sentinel instead if that pooled socket turns
+--- out dead (the wrapper then reruns with pooled_ok=false).
+local function attempt(label, request, key, scheme, host, port, path, method,
+                       block, pooled_ok)
+    local sock
+    local reused = false
+    if pooled_ok and pool and pool.key == key then
+        sock = pool.sock
+        pool = nil
+        reused = true
+    else
+        if pool then pool_close() end -- parked socket for another endpoint
+        sock = socket.tcp()
+        if not sock then error("socket.tcp() failed") end
+        sock:settimeout(0)
+    end
     local ssl_mod
     if scheme == "https" then
         local ok_ssl, mod = pcall(require, "ssl")
@@ -267,6 +296,7 @@ local function do_request_async(label, request)
     local body_read = 0
     local sink = request.sink or function() return true end
     local sink_failed = nil
+    local pooled_out = false   -- run() parked `sock` in `pool`; don't close
 
     local function a_send(data)
         local i = 1
@@ -341,66 +371,81 @@ local function do_request_async(label, request)
     end
 
     local function run()
-        -- Connect with the plain non-blocking socket FIRST, then wrap and
-        -- drive dohandshake() through its want* states — the exact order
-        -- ssl.https (KOReader's blocking path) uses on every request.
-        while true do
-            local res, cerr = sock:connect(host, port)
-            if res or cerr == "already connected" then break end
-            if cerr == "timeout" or cerr == "Operation already in progress" then
-                if not wait_io("w") then close_sock(); return "timeout" end
-            else
-                close_sock()
-                return cerr
-            end
-        end
-        if ssl_mod then
-            -- TLS replicates the KOReader-patched ssl.https that serves
-            -- every blocking request on the device successfully. luasec
-            -- >=1.x (KOReader ships v1.3.2-15) REQUIRES a protocol string
-            -- in context.create: nil throws "bad argument #1 to 'create'"
-            -- and the 0.x "all" is rejected as "invalid protocol (all)"
-            -- — both burned us in the field (crash.log 1.11.0/1.11.1).
-            -- "any" is ssl.https's own value; the options list is its
-            -- exact list. Verification mirrors KOReader's patches:
-            -- verify=peer against the bundled CA store (certifi) when
-            -- get_system_ca() finds one, "none" otherwise; SNI before
-            -- the handshake and checkhostname after, like their
-            -- default_verify / check_hostname patches.
-            local wrap_cfg = {
-                mode = "client",
-                protocol = "any",
-                options = { "all", "no_sslv2", "no_sslv3", "no_tlsv1" },
-            }
-            local ok_ca, ca = pcall(ssl_mod.get_system_ca)
-            if ok_ca and ca then
-                wrap_cfg.cafile = ca
-                wrap_cfg.verify = "peer"
-            else
-                wrap_cfg.verify = "none"
-            end
-            local wrapped, werr = ssl_mod.wrap(sock, wrap_cfg)
-            if not wrapped then error("ssl wrap failed: " .. tostring(werr)) end
-            sock = wrapped
-            -- sni/checkhostname are the fork's methods; tolerate builds
-            -- that lack them (pcall) rather than losing async wholesale.
-            pcall(function() sock:sni(host) end)
+        if not reused then
+            -- Connect with the plain non-blocking socket FIRST, then wrap and
+            -- drive dohandshake() through its want* states — the exact order
+            -- ssl.https (KOReader's blocking path) uses on every request.
             while true do
-                local res, herr = sock:dohandshake()
-                if res then break end
-                if herr == "wantread" then
-                    if not wait_io("r") then close_sock(); return "timeout" end
-                elseif herr == "wantwrite" then
+                local res, cerr = sock:connect(host, port)
+                if res or cerr == "already connected" then break end
+                if cerr == "timeout" or cerr == "Operation already in progress" then
                     if not wait_io("w") then close_sock(); return "timeout" end
                 else
                     close_sock()
-                    return "ssl handshake failed: " .. tostring(herr)
+                    return cerr
                 end
             end
-            local ok_h, matched = pcall(function() return sock:checkhostname(host) end)
-            if ok_h and matched == false then
+            if ssl_mod then
+                -- TLS replicates the KOReader-patched ssl.https that serves
+                -- every blocking request on the device successfully. luasec
+                -- >=1.x (KOReader ships v1.3.2-15) REQUIRES a protocol string
+                -- in context.create: nil throws "bad argument #1 to 'create'"
+                -- and the 0.x "all" is rejected as "invalid protocol (all)"
+                -- — both burned us in the field (crash.log 1.11.0/1.11.1).
+                -- "any" is ssl.https's own value; the options list is its
+                -- exact list. Verification mirrors KOReader's patches:
+                -- verify=peer against the bundled CA store (certifi) when
+                -- get_system_ca() finds one, "none" otherwise; SNI before
+                -- the handshake and checkhostname after, like their
+                -- default_verify / check_hostname patches.
+                local wrap_cfg = {
+                    mode = "client",
+                    protocol = "any",
+                    options = { "all", "no_sslv2", "no_sslv3", "no_tlsv1" },
+                }
+                local ok_ca, ca = pcall(ssl_mod.get_system_ca)
+                if ok_ca and ca then
+                    wrap_cfg.cafile = ca
+                    wrap_cfg.verify = "peer"
+                else
+                    wrap_cfg.verify = "none"
+                end
+                local wrapped, werr = ssl_mod.wrap(sock, wrap_cfg)
+                if not wrapped then error("ssl wrap failed: " .. tostring(werr)) end
+                sock = wrapped
+                -- sni/checkhostname are the fork's methods; tolerate builds
+                -- that lack them (pcall) rather than losing async wholesale.
+                pcall(function() sock:sni(host) end)
+                while true do
+                    local res, herr = sock:dohandshake()
+                    if res then break end
+                    if herr == "wantread" then
+                        if not wait_io("r") then close_sock(); return "timeout" end
+                    elseif herr == "wantwrite" then
+                        if not wait_io("w") then close_sock(); return "timeout" end
+                    else
+                        close_sock()
+                        return "ssl handshake failed: " .. tostring(herr)
+                    end
+                end
+                local ok_h, matched = pcall(function() return sock:checkhostname(host) end)
+                if ok_h and matched == false then
+                    close_sock()
+                    return "ssl: hostname mismatch"
+                end
+                note_progress()
+            end
+        else
+            -- Reused keep-alive socket: zero-timeout PEEK before sending
+            -- anything. would-block (nil + timeout/wantread/wantwrite) is
+            -- the healthy answer; a FIN ("closed") or unsolicited data
+            -- means the server hung up or the stream desynced -> STALE,
+            -- and the wrapper redoes the request on a fresh connection
+            -- (nothing was sent yet, so a replay cannot duplicate).
+            local d, perr = sock:receive(1)
+            if d ~= nil or perr == "closed" then
                 close_sock()
-                return "ssl: hostname mismatch"
+                return STALE
             end
             note_progress()
         end
@@ -412,7 +457,11 @@ local function do_request_async(label, request)
             "Host: " .. ((port == (scheme == "https" and 443 or 80)) and host or (host .. ":" .. port)),
             "User-Agent: " .. (socketutil and socketutil.USER_AGENT or "webdav-autosync/KOReader"),
             "Accept: */*",
-            "Connection: close",
+            -- Keep-alive by default; the pool decides after reading the
+            -- response whether the socket is actually parkable (server
+            -- "Connection: close", unframed bodies, sink errors all
+            -- force a close).
+            "Connection: keep-alive",
         }
         if request.user and request.user ~= "" and request.password and request.password ~= "" then
             table.insert(lines, "Authorization: Basic " .. b64(request.user .. ":" .. request.password))
@@ -461,6 +510,12 @@ local function do_request_async(label, request)
         local cl = tonumber(headers["content-length"] or "")
         local chunked = headers["transfer-encoding"]
             and headers["transfer-encoding"]:lower():find("chunked") ~= nil
+        -- Parkable once fully read? Needs complete framing (the next
+        -- request's status line must start exactly where this response
+        -- ends), a numeric status, and no server-side close intent.
+        local reusable = type(code) == "number"
+            and (cl ~= nil or chunked or code == 204 or code == 304)
+            and tostring(headers["connection"] or ""):lower() ~= "close"
         if code ~= 204 and code ~= 304 then
             if chunked then
                 while true do
@@ -507,17 +562,54 @@ local function do_request_async(label, request)
             end
         end
         finish_sink()
-        close_sock()
+        if reusable and code and not sink_failed then
+            pool = { key = key, sock = sock }
+            pooled_out = true
+        else
+            close_sock()
+        end
         if sink_failed then return sink_failed end
-        logger.dbg(string.format("webdav_autosync: %s url=%s status=%s bytes=%d async=1",
-            label, request.url, tostring(code), body_read))
+        logger.dbg(string.format(
+            "webdav_autosync: %s url=%s status=%s bytes=%d async=1 ka=%s",
+            label, request.url, tostring(code), body_read,
+            pooled_out and "keep" or "close"))
         if not code then return "closed" end
         return code, headers, code .. " " .. reason
     end
 
     local ok_run, r1, r2, r3 = pcall(run)
-    close_sock()
+    if not pooled_out then close_sock() end
     if not ok_run then error(r1) end -- structural: propagate to do_request fallback
+    return r1, r2, r3
+end
+
+--- One non-blocking HTTP exchange (keep-alive wrapper around attempt()).
+--- `request` uses the same table shape socket.http.request accepts (url,
+--- method, headers, source, sink, user, password). Throws on *structural*
+--- failures (our own bug or an API surprise) so do_request can fall back
+--- to the blocking transport; ordinary network outcomes are RETURNED as
+--- values like on the blocking path. Returns code, headers, status — the
+--- blocking path's triple.
+local function do_request_async(label, request)
+    local url = request.url
+    local scheme, hostport, rest = url:match("^(https?)://([^/%?]+)(.*)$")
+    if not scheme then error("cannot parse url: " .. tostring(url)) end
+    local host = hostport:match("^(.*)@[^@]*$") or hostport:gsub(":%d+$", "")
+    local port = tonumber(hostport:match(":(%d+)$")) or (scheme == "https" and 443 or 80)
+    local path = rest
+    if path == "" then path = "/" end
+    local method = request.method or "GET"
+    local block = request._async_block or ASYNC_BLOCK_TIMEOUT
+    local key = scheme .. "|" .. host .. "|" .. port
+
+    local r1, r2, r3 = attempt(label, request, key, scheme, host, port,
+        path, method, block, true)
+    if r1 == STALE then
+        logger.dbg("webdav_autosync: keep-alive stale key=" .. key
+            .. " — reconnecting")
+        return attempt(label, request, key, scheme, host, port,
+            path, method, block, false)
+    end
     return r1, r2, r3
 end
 
