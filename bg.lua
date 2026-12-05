@@ -115,6 +115,42 @@ function bg.on_job_end(fn)
     on_job_end_fn = fn
 end
 
+-- ---------- main-loop probe (field forensics, 12/05 round 3) ----------
+-- The round-3 log proved the FM's input events sit in the kernel queue
+-- (kernel stamps lag the log by up to 14 s) while OUR ticks keep firing
+-- and toasts keep painting — i.e. UIManager's frame loop runs but never
+-- reaches Input:waitEvent, or waitEvent does not return them. UIManager's
+-- only path that can skip input for seconds is its `repeat _checkTasks
+-- until not _task_queue_dirty` loop: a self-rescheduling due task starves
+-- the poll forever while timers keep running. Whether that is what
+-- happens HERE (and which queue is jammed) is decided by this probe:
+-- every ~40 job ticks (≈1 s) it logs the UIManager task-queue depth and
+-- how far the earliest task is from due, plus the Input gesture-timer
+-- queue. head_ms<=0 with a growing taskq while input starves == a task
+-- chain is starving the poll; a quiet queue == the loss is below
+-- UIManager (input layer), which changes the whole target. dbg-only, and
+-- fully pcall-guarded: a probe bug must never break the job it watches.
+local PROBE_EVERY_TICKS = 40
+local function loop_probe(c)
+    local ok, line = pcall(function()
+        local tq = UIManager._task_queue or {}
+        local head = tq[#tq] -- earliest task sits at the tail (descending queue)
+        local now = UIManager:getTime()
+        local head_ms = head and math.floor((head.time - now) / 1000) or -1
+        local ntimers, timer_ms = 0, -1
+        local ok_d, device = pcall(require, "device")
+        local inp = ok_d and device and device.input
+        if inp and inp.timer_callbacks and inp.timer_callbacks[1] then
+            ntimers = #inp.timer_callbacks
+            timer_ms = math.floor((inp.timer_callbacks[1].deadline - now) / 1000)
+        end
+        return string.format(
+            "webdav_autosync: loop_probe name=%s ticks=%d taskq=%d head_ms=%d input_timers=%d timer_ms=%d",
+            tostring(c.name), c.tick_count or 0, #tq, head_ms, ntimers, timer_ms)
+    end)
+    if ok then logger.dbg(line) end
+end
+
 --- Resume the job coroutine and route whatever it yields next.
 --- Every entry into the coroutine goes through here so the state
 --- machine has exactly one driver.
@@ -137,6 +173,8 @@ local function resume(co, ...)
         local due = clock_now() + interval
         UIManager:scheduleIn(interval, function()
             if current ~= c then return end
+            c.tick_count = (c.tick_count or 0) + 1
+            if c.tick_count % PROBE_EVERY_TICKS == 0 then loop_probe(c) end
             local late = clock_now() - due
             if late > LATE_BACKOFF_THRESHOLD then
                 -- Saturated main loop: skip this cycle entirely and

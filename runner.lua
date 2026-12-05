@@ -126,14 +126,19 @@ function ProgressNote:_paint(text, force)
         end
         self.shown = self.Notification:new{ text = text, timeout = false }
         UIManager:show(self.shown)
-        -- Synchronous flush. A plain show() only queues a repaint, and the
-        -- queue is flushed when the main loop returns — which can be MANY
-        -- seconds later, because the very next thing this coroutine does is
-        -- usually a blocking call (LuaSocket resolves the hostname inside
-        -- the connect; getaddrinfo cannot be made non-blocking). Paint
-        -- NOW, while the main loop is still responsive. Own pcall: a paint
+        -- SYNCHRONOUS FLUSH FOR THE FIRST (force) PAINT ONLY. The frame at
+        -- tap time must reach the screen before the coroutine enters the
+        -- blocking first request (LuaSocket resolves the hostname inside
+        -- the connect; getaddrinfo cannot be made non-blocking), and a
+        -- queued repaint would not drain until that request completes.
+        -- Throttled counter updates must NOT force the screen: each forced
+        -- flush is an e-ink marker wait (several hundred ms) inside the
+        -- main loop every ~2 s of job time — exactly the main-loop pressure
+        -- page turns need (12/05 round-3 field data). Own pcall: a paint
         -- flush surprise must not kill a notification that is on screen.
-        pcall(function() UIManager:forceRePaint() end)
+        if force then
+            pcall(function() UIManager:forceRePaint() end)
+        end
     end)
     if not ok then
         self.dead = true

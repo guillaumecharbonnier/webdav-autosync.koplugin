@@ -15,6 +15,14 @@ package.path = (arg[0]:match("^(.*)/[^/]+$") or ".") .. "/../?.lua;" .. package.
 
 local now = 0
 local sched = {}
+
+-- Controllable wall clock. ProgressNote's 2 s paint throttle reads
+-- os.time(); frozen harness time silently throttles every non-forced
+-- paint away, which once let a flush-policy assertion pass while
+-- measuring zero paints. Tests that want repeated paints advance
+-- fake_wall.
+local fake_wall = 100000
+os.time = function() return fake_wall end
 local shown, closed = {}, {}
 
 local repaints = 0
@@ -208,9 +216,14 @@ check("note: planner dir hook fired (3 dirs counted)", dirs_seen == 3, tostring(
 -- the main loop — round-3 lesson: that is pressure page turns need).
 reset_ui()
 local rp2_before = repaints
+local notif2_before = notif_created
 bg.spawn("no-flush", function()
     runner.run_planned(function(c)
-        for _ = 1, 8 do dirs_seen2 = (dirs_seen2 or 0) + 1; c._on_dir() end
+        for _ = 1, 8 do
+            fake_wall = fake_wall + 2   -- outlive the 2 s paint throttle
+            dirs_seen2 = (dirs_seen2 or 0) + 1
+            c._on_dir()
+        end
         return { actions = { to_download = {}, to_upload = {}, conflicts = {}, deletions = {} },
                  local_folder = "/d" }
     end,
@@ -218,8 +231,15 @@ bg.spawn("no-flush", function()
         { show_progress = true, silent_mode = true,
           plan_failure_label = "progress sync", on_done = function() end })
 end)
+-- Without this guard the flush assertion is vacuous: a frozen clock
+-- throttles every dir paint away (that is how 1.12.5 shipped still
+-- force-flushing every paint despite a green suite).
+local dir_paints = notif_created - notif2_before
+check("note: throttled dir paints actually run when 2 s elapse",
+    dir_paints >= 7, string.format("paints=%d", dir_paints))
 check("note: only the start paint force-flushes (dir paints go via the queue)",
-    repaints == rp2_before + 1, string.format("flushes=%d", repaints - rp2_before))
+    repaints == rp2_before + 1,
+    string.format("flushes=%d paints=%d", repaints - rp2_before, dir_paints))
 
 -- The tap-time paint rule: the banner must appear BEFORE any planner
 -- work (a slow first request must never gate the first frame). A planner
