@@ -240,20 +240,11 @@ local function do_request_async(label, request)
     local sock = socket.tcp()
     if not sock then error("socket.tcp() failed") end
     sock:settimeout(0)
+    local ssl_mod
     if scheme == "https" then
-        local ok_ssl, ssl = pcall(require, "ssl")
-        if not ok_ssl or not ssl then error("ssl module unavailable") end
-        -- Deliberately minimal config. LuaSec >=1.0 (what KOReader ships)
-        -- HARD-REJECTS the old 0.x spellings — protocol="all" errors out
-        -- with "invalid protocol (all)" and would throw us onto the
-        -- blocking transport for the whole process. Omitting protocol
-        -- gives SSL auto-negotiation (TLS_method), and the legacy
-        -- options={ "all", "no_sslv2", "no_sslv3" } list is both obsolete
-        -- (OpenSSL 3 removed those methods) and equally subject to hard
-        -- rejection. Modern minimum TLS is enforced server-side anyway.
-        local wrapped, werr = ssl.wrap(sock, { mode = "client" })
-        if not wrapped then error("ssl wrap failed: " .. tostring(werr)) end
-        sock = wrapped
+        local ok_ssl, mod = pcall(require, "ssl")
+        if not ok_ssl or not mod then error("ssl module unavailable") end
+        ssl_mod = mod
     end
 
     local deadline = socket.gettime() + block
@@ -350,8 +341,9 @@ local function do_request_async(label, request)
     end
 
     local function run()
-        -- Connect (+ TLS handshake): wrap first, connect on the wrapped
-        -- socket, drive dohandshake() through its want* states.
+        -- Connect with the plain non-blocking socket FIRST, then wrap and
+        -- drive dohandshake() through its want* states — the exact order
+        -- ssl.https (KOReader's blocking path) uses on every request.
         while true do
             local res, cerr = sock:connect(host, port)
             if res or cerr == "already connected" then break end
@@ -362,7 +354,37 @@ local function do_request_async(label, request)
                 return cerr
             end
         end
-        if scheme == "https" then
+        if ssl_mod then
+            -- TLS replicates the KOReader-patched ssl.https that serves
+            -- every blocking request on the device successfully. luasec
+            -- >=1.x (KOReader ships v1.3.2-15) REQUIRES a protocol string
+            -- in context.create: nil throws "bad argument #1 to 'create'"
+            -- and the 0.x "all" is rejected as "invalid protocol (all)"
+            -- — both burned us in the field (crash.log 1.11.0/1.11.1).
+            -- "any" is ssl.https's own value; the options list is its
+            -- exact list. Verification mirrors KOReader's patches:
+            -- verify=peer against the bundled CA store (certifi) when
+            -- get_system_ca() finds one, "none" otherwise; SNI before
+            -- the handshake and checkhostname after, like their
+            -- default_verify / check_hostname patches.
+            local wrap_cfg = {
+                mode = "client",
+                protocol = "any",
+                options = { "all", "no_sslv2", "no_sslv3", "no_tlsv1" },
+            }
+            local ok_ca, ca = pcall(ssl_mod.get_system_ca)
+            if ok_ca and ca then
+                wrap_cfg.cafile = ca
+                wrap_cfg.verify = "peer"
+            else
+                wrap_cfg.verify = "none"
+            end
+            local wrapped, werr = ssl_mod.wrap(sock, wrap_cfg)
+            if not wrapped then error("ssl wrap failed: " .. tostring(werr)) end
+            sock = wrapped
+            -- sni/checkhostname are the fork's methods; tolerate builds
+            -- that lack them (pcall) rather than losing async wholesale.
+            pcall(function() sock:sni(host) end)
             while true do
                 local res, herr = sock:dohandshake()
                 if res then break end
@@ -372,9 +394,15 @@ local function do_request_async(label, request)
                     if not wait_io("w") then close_sock(); return "timeout" end
                 else
                     close_sock()
-                    return herr or "handshake failed"
+                    return "ssl handshake failed: " .. tostring(herr)
                 end
             end
+            local ok_h, matched = pcall(function() return sock:checkhostname(host) end)
+            if ok_h and matched == false then
+                close_sock()
+                return "ssl: hostname mismatch"
+            end
+            note_progress()
         end
 
         -- Request head. Header keys arrive as the caller spelled them
@@ -506,12 +534,13 @@ end
 --- Transport selection: inside a live bg job coroutine (and with a
 --- healthy async engine) the non-blocking path runs, so the UI loop
 --- never stalls. A *structural* async failure (thrown, not returned)
---- disables the async engine for the rest of the process and re-runs
---- THIS request over the blocking path; returned error codes are real
---- outcomes and are passed straight to the caller. Re-running is safe
---- because a throw only happens before any sink byte was produced — a
---- half-fed sink (file handle mid-write) can never be replayed, and the
---- async path never throws once bytes started flowing.
+--- re-runs THIS request over the blocking path; ASYNC_THROW_LIMIT
+--- consecutive throws disable the async engine for the rest of the
+--- process. Returned error codes are real outcomes and are passed
+--- straight to the caller. Re-running is safe because a throw only
+--- happens before any sink byte was produced — a half-fed sink (file
+--- handle mid-write) can never be replayed, and the async path never
+--- throws once bytes started flowing.
 -- Tolerance for STRUCTURAL async failures (thrown, not returned): ONE
 -- throw already costs the user a fully blocking request — and with the
 -- engine pinned off, every later sync freezes the reader again (a real
