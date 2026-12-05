@@ -59,6 +59,87 @@ local settings = require("settings")
 -- later and only reports after the last attempt fails.
 local PLAN_RETRY_DELAYS = { 20, 60 }
 
+-- Is the network *provably* down? Cheap, local-only probes (no DNS —
+-- DNS is what fails ambiguously): radio off or no default route means
+-- no retry ladder can possibly succeed, so the {20,60}s ladder must
+-- abort and tell the user instead of grinding for 80 s. Anything less
+-- conclusive (route up but server errors) keeps the ladder — the
+-- network being up says nothing about the server.
+local function network_down()
+    local ok_nm, NetworkMgr = pcall(require, "ui/network/manager")
+    if not ok_nm or not NetworkMgr then return false end
+    if NetworkMgr.isWifiOn and not NetworkMgr:isWifiOn() then return true end
+    if NetworkMgr.hasDefaultRoute and not NetworkMgr:hasDefaultRoute() then return true end
+    return false
+end
+
+-- ---------- on-screen progress note (manual syncs only) ----------
+-- A manual sync now runs fully in the background, which removed the old
+-- modal "Syncing…" box — and left ~25 s of total silence after the
+-- started-toast expired (field feedback: "feels frozen"). This is the
+-- replacement: a non-modal Notification toast that stays up during the
+-- job and re-paints (throttled) with scanning/transfer counts. It is a
+-- toast (KOReader closes toasts on any tap and propagates the event —
+-- reading is never blocked); the next throttled update brings it back.
+-- Every widget call is pcall-guarded: a widget surprise must never
+-- break the sync it is only annotating.
+local ProgressNote = {}
+ProgressNote.__index = ProgressNote
+
+function ProgressNote.new(title)
+    local ok_n, Notification = pcall(require, "ui/widget/notification")
+    if not ok_n or not Notification then return nil end
+    return setmetatable({
+        Notification = Notification,
+        title = title,
+        dirs = 0,
+        done_actions = 0,
+        total_actions = nil,
+        shown = nil,
+        last_paint = 0,
+        dead = false,
+    }, ProgressNote)
+end
+
+function ProgressNote:_paint(text, force)
+    if self.dead then return end
+    local now = os.time()
+    if not force and (now - self.last_paint) < 2 then return end
+    self.last_paint = now
+    local ok = pcall(function()
+        if self.shown then UIManager:close(self.shown) end
+        self.shown = self.Notification:new{ text = text, timeout = false }
+        UIManager:show(self.shown)
+    end)
+    if not ok then self.dead = true end
+end
+
+function ProgressNote:dir()
+    self.dirs = self.dirs + 1
+    self:_paint(self.title .. "  " .. tostring(self.dirs))
+end
+
+function ProgressNote:begin_actions(total)
+    self.total_actions = total
+    if total > 0 then self:_paint(self.title .. "  0/" .. tostring(total), true) end
+end
+
+function ProgressNote:action()
+    if self.total_actions and self.total_actions > 0 then
+        self.done_actions = self.done_actions + 1
+        self:_paint(self.title .. "  " .. tostring(self.done_actions)
+            .. "/" .. tostring(self.total_actions))
+    end
+end
+
+function ProgressNote:close()
+    if self.dead then return end
+    self.dead = true
+    pcall(function()
+        if self.shown then UIManager:close(self.shown); self.shown = nil end
+    end)
+end
+
 -- Seconds an auto-dismissing toast stays up.
 local TOAST_TIMEOUT = 4
 
@@ -88,12 +169,13 @@ end
 -- readable while the download is in flight, and the rename publishes a
 -- complete file — no window where a lazily-reading PDFium handle could see
 -- a half-written book.
-local function run_action_loop(plan_obj, stats, on_action_failure, open_document_path)
+local function run_action_loop(plan_obj, stats, on_action_failure, open_document_path, on_progress)
     for _, a in ipairs(plan_obj.actions.to_download) do
         if open_document_path and a.local_path == open_document_path then
             a.atomic = true
         end
         local ok, msg = sync.do_action(plan_obj, "download", a)
+        if on_progress then on_progress() end
         if ok then
             stats.downloaded = stats.downloaded + 1
             table.insert(stats.downloaded_rels, a.rel)
@@ -105,6 +187,7 @@ local function run_action_loop(plan_obj, stats, on_action_failure, open_document
     end
     for _, a in ipairs(plan_obj.actions.to_upload) do
         local ok, msg = sync.do_action(plan_obj, "upload", a)
+        if on_progress then on_progress() end
         if ok then
             stats.uploaded = stats.uploaded + 1
         else
@@ -721,7 +804,10 @@ local function run_one_way(ctx)
     local silent_mode = ctx.silent_mode == true
     local chain_stats = ctx.chain_stats
     local syncing_msg
-    if not silent_mode then
+    local note
+    if ctx.show_progress then note = ProgressNote.new(_("Syncing…")) end
+    if note then ctx._on_dir = function() note:dir() end end
+    if not silent_mode and not note then
         -- Auto-dismissing "started" toast — the old modal InfoMessage +
         -- forceRePaint was the freeze the background engine removes.
         syncing_msg = InfoMessage:new{ text = _("Syncing…"), timeout = 2 }
@@ -731,14 +817,20 @@ local function run_one_way(ctx)
     for attempt = 0, #PLAN_RETRY_DELAYS do
         downloaded, skipped, failed, err, downloaded_rels = sync.run_sync(
                 ctx.server_url, ctx.username, ctx.password,
-                ctx.local_folder, nil, ctx.file_extensions)
+                ctx.local_folder, nil, ctx.file_extensions, ctx._on_dir)
         if not err or not is_transient(err) then break end
+        if network_down() then
+            logger.info("webdav_autosync: book sync one-way plan aborted reason=network-offline")
+            err = tostring(err) .. " — " .. _("network unavailable")
+            break
+        end
         if not bg.sleep(PLAN_RETRY_DELAYS[attempt + 1]) then break end
         logger.info(string.format(
             "webdav_autosync: book sync one-way plan transient err=%s attempt=%d — retrying silently",
             tostring(err), attempt + 1))
     end
     if syncing_msg then UIManager:close(syncing_msg) end
+    if note then note:close() end
     logger.info(string.format(
         "webdav_autosync: book sync done mode=one_way downloaded=%d skipped=%d failed=%d",
         downloaded, skipped, failed))
@@ -803,7 +895,10 @@ local function run_planned(plan_fn, ctx, opts)
     local toast = opts.toast == true
 
     local syncing_msg
-    if not silent_mode then
+    local note
+    if opts.show_progress then note = ProgressNote.new(syncing_text) end
+    if note then ctx._on_dir = function() note:dir() end end
+    if not silent_mode and not note then
         syncing_msg = InfoMessage:new{ text = syncing_text, timeout = 2 }
         UIManager:show(syncing_msg)
     end
@@ -811,11 +906,21 @@ local function run_planned(plan_fn, ctx, opts)
     -- Planning is where oversized syncs used to die with wantread on
     -- strict servers. Transient failures retry silently in the
     -- background (the reader keeps running through the backoff sleep);
-    -- only the last attempt's failure surfaces.
+    -- only the last attempt's failure surfaces. A provably-down
+    -- network (radio off / no default route) aborts the ladder
+    -- immediately — an 80 s wait could never fix it, and the field
+    -- report was indistinguishable from a hang.
     local plan_obj, err
     for attempt = 0, #PLAN_RETRY_DELAYS do
         plan_obj, err = plan_fn(ctx)
         if plan_obj or not is_transient(err) then break end
+        if network_down() then
+            logger.info(string.format(
+                "webdav_autosync: %s plan aborted reason=network-offline err=%s",
+                plan_failure_label, tostring(err)))
+            err = tostring(err) .. " — " .. _("network unavailable")
+            break
+        end
         if not bg.sleep(PLAN_RETRY_DELAYS[attempt + 1]) then break end
         logger.info(string.format(
             "webdav_autosync: %s plan transient err=%s attempt=%d — retrying silently",
@@ -824,6 +929,7 @@ local function run_planned(plan_fn, ctx, opts)
     if syncing_msg then UIManager:close(syncing_msg) end
 
     if not plan_obj then
+        if note then note:close() end
         logger.warn(string.format(
             "webdav_autosync: %s plan failed: %s", plan_failure_label, tostring(err)))
         if chain_stats then
@@ -839,7 +945,14 @@ local function run_planned(plan_fn, ctx, opts)
     end
 
     local stats = init_stats_from_plan(plan_obj)
-    run_action_loop(plan_obj, stats, on_action_failure, opts.open_document_path)
+    if note then
+        note:begin_actions(#plan_obj.actions.to_download + #plan_obj.actions.to_upload)
+    end
+    run_action_loop(plan_obj, stats, on_action_failure, opts.open_document_path,
+        note and function() note:action() end)
+    -- The note is job-phase furniture: retire it before cache flush and
+    -- dialogs so the summary/dialog owns the screen from here on.
+    if note then note:close() end
 
     -- Flush the cache BEFORE possibly parking for hours on the deletion
     -- / conflict dialogs: rows for actions that already ran must

@@ -336,7 +336,7 @@ end
 --- worry about which slot carries which number, the way it had to
 --- pre-v1.7.1 when the second return doubled as "skipped" or "failed"
 --- depending on whether anything failed.
-local function run_sync(server_url, username, password, local_folder, progress_cb, extensions_filter)
+local function run_sync(server_url, username, password, local_folder, progress_cb, extensions_filter, on_dir)
     if not server_url or type(server_url) ~= "string" then
         return 0, 0, 0, "Server URL is not set", {}
     end
@@ -351,7 +351,7 @@ local function run_sync(server_url, username, password, local_folder, progress_c
         return 0, 0, 0, "Download folder is not set", {}
     end
     local_folder = local_folder:gsub("/+$", "")
-    local list, code, err = webdav.list_all(server_url, username, password)
+    local list, code, err = webdav.list_all(server_url, username, password, on_dir)
     if not list then
         return 0, 0, 0, "List failed: " .. tostring(code) .. " " .. tostring(err), {}
     end
@@ -625,12 +625,12 @@ end
 --- Plan a two-way sync of book files (filtered by the extensions filter).
 --- See diff_indices for the action taxonomy. Returns a plan table the caller
 --- drives via do_action and save_cache, or nil + error message.
-local function plan(server_url, username, password, local_folder, extensions_filter)
+local function plan(server_url, username, password, local_folder, extensions_filter, on_dir)
     local trimmed_folder, verr = validate_two_way_inputs(server_url, local_folder)
     if not trimmed_folder then return nil, verr end
     local_folder = trimmed_folder
 
-    local list, code, err = webdav.list_all(server_url, username, password)
+    local list, code, err = webdav.list_all(server_url, username, password, on_dir)
     if not list then
         return nil, "List failed: " .. tostring(code) .. " " .. tostring(err)
     end
@@ -762,12 +762,12 @@ end
 --- highlights, custom metadata, custom cover). Same shape as `plan`; only the
 --- file selection differs (sidecar paths, no extension filter). The cache is
 --- shared with `plan` — sidecar relpaths and book-file relpaths are disjoint.
-local function plan_progress(server_url, username, password, local_folder)
+local function plan_progress(server_url, username, password, local_folder, on_dir)
     local trimmed_folder, verr = validate_two_way_inputs(server_url, local_folder)
     if not trimmed_folder then return nil, verr end
     local_folder = trimmed_folder
 
-    local list, code, err = webdav.list_all(server_url, username, password)
+    local list, code, err = webdav.list_all(server_url, username, password, on_dir)
     if not list then
         return nil, "List failed: " .. tostring(code) .. " " .. tostring(err)
     end

@@ -125,6 +125,9 @@ local function dispatch_auto_chain(opts)
     end
     if progress_on and books_on then
         local chain_stats = runner.make_empty_chain_stats()
+        -- Manual-chain contract, same reasoning: one remote walk feeds
+        -- both phases; off when the chain closes.
+        require("webdav").walk_cache_enable(true)
         plugin:doProgressSync({
             trigger = trigger,
             silent_mode = true,
@@ -136,6 +139,7 @@ local function dispatch_auto_chain(opts)
                     chain_stats = chain_stats,
                     hold_lock = true,
                     on_done = function()
+                        require("webdav").walk_cache_enable(false)
                         finish_chain()
                         if runner.chain_total_failed(chain_stats) > 0 then
                             runner.show_chain_summary(chain_stats)
