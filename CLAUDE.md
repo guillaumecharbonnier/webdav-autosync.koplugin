@@ -261,7 +261,21 @@ Every log line starts with `webdav_autosync:` so it can be greppd from `crash.lo
 
 ## Releases
 
-A tag matching `v*` triggers `.github/workflows/release.yml`, which builds `webdav-autosync.koplugin-<tag>.zip` (runtime files only: `_meta.lua`, `main.lua`, `settings.lua`, `triggers.lua`, `runner.lua`, `ui.lua`, `sync.lua`, `webdav.lua`, `bg.lua`, `LICENSE`, `README.md` — dev tooling like `Makefile`, `selene.toml`, `koreader.yml`, `.editorconfig`, `CLAUDE.md` excluded) and publishes a GitHub Release with auto-generated notes.
+A tag matching `v*` triggers `.github/workflows/release.yml` (**but NOT out of
+the box on this repo — it's a fork**: GitHub requires an explicit consent click
+on the fork's Actions tab before any workflow runs there, and that click has
+never happened; tags `v1.12.3`/`v1.12.5` silently triggered nothing, verified
+2026-12-05. Until someone clicks *I understand my workflows, go ahead and
+enable them* on the fork's Actions page, cut releases MANUALLY, replicating the
+workflow: `git archive v<X.Y.Z> | tar -x -C build/webdav-autosync.koplugin
+<meta+modules+LICENSE+README>`, `zip -r webdav-autosync.koplugin-v<X.Y.Z>.zip
+webdav-autosync.koplugin/` from the parent dir, then `gh release create
+v<X.Y.Z> --title v<X.Y.Z> --generate-notes <zip>`. v1.12.5 was published this
+way.), which builds `webdav-autosync.koplugin-<tag>.zip` (runtime files only:
+`_meta.lua`, `main.lua`, `settings.lua`, `triggers.lua`, `runner.lua`, `ui.lua`,
+`sync.lua`, `webdav.lua`, `bg.lua`, `LICENSE`, `README.md` — dev tooling like
+`Makefile`, `selene.toml`, `koreader.yml`, `.editorconfig`, `CLAUDE.md` excluded)
+and publishes a GitHub Release with auto-generated notes.
 
 The workflow guards against tag/version drift: tag (without leading `v`) must match `version` in `_meta.lua` or it fails fast. To cut a release: bump `_meta.lua` `version`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
