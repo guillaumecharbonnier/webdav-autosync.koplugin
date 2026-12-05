@@ -457,6 +457,20 @@ local function attempt(label, request, key, scheme, host, port, path, method,
                 end
                 local wrapped, werr = ssl_mod.wrap(sock, wrap_cfg)
                 if not wrapped then error("ssl wrap failed: " .. tostring(werr)) end
+                -- THE wrapped socket carries LuaSec's OWN timeout: the raw
+                -- socket's settimeout(0) does not propagate through the wrap,
+                -- and LuaSec's default is to BLOCK inside poll() until data
+                -- arrives instead of returning wantread/wantwrite. Without
+                -- this line every TLS request ran "async" yet never yielded:
+                -- the whole UI froze for every round-trip of the walk (the
+                -- device-side freeze of every field round, proven by the
+                -- 12/05 round-4 log — fewer than 40 pump ticks across a 14 s
+                -- walk). luasec's own samples/wantread and copas set the
+                -- timeout on the wrapped socket for exactly this reason.
+                -- No pcall: a LuaSec without settimeout must NOT silently
+                -- re-freeze the UI — throw, fall back blocking, mark async
+                -- broken (the 3-streak guard) like any structural surprise.
+                wrapped:settimeout(0)
                 sock = wrapped
                 -- sni/checkhostname are the fork's methods; tolerate builds
                 -- that lack them (pcall) rather than losing async wholesale.

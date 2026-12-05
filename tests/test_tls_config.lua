@@ -23,6 +23,7 @@ local ssl_enabled = true
 local sys_ca = "/koreader/data/ca-bundle.crt"
 local hostcheck_ok = true
 local fake_methods = true   -- fake wrapped socket carries sni/checkhostname?
+local fake_settimeout = true -- fake wrapped socket carries settimeout?
 
 -- One canned PROPFIND exchange: status + CL header + empty headers tail.
 local RESP = { "HTTP/1.1 207 Multi-Status", "content-length: 0", "" }
@@ -38,6 +39,17 @@ end
 
 local function make_wrapped()
     local w = {}
+    -- LuaSec keeps its own timeout on the WRAPPED socket: without
+    -- settimeout(0) after wrap, dohandshake/receive/send block inside
+    -- LuaSec's poll() and NEVER return want* — the async coroutine
+    -- would never yield and the UI would freeze for every round-trip
+    -- (the field freeze of every round until the 12/05 round-4 log
+    -- caught it: <40 pump ticks across a 14 s TLS walk). So the call,
+    -- its argument, and its position (right after wrap, before the
+    -- handshake) are all pinned here.
+    if fake_settimeout then
+        function w:settimeout(t) seq[#seq + 1] = "settimeout:" .. tostring(t) end
+    end
     function w:dohandshake() seq[#seq + 1] = "handshake"; return 1 end
     function w:send(d) seq[#seq + 1] = "send"; sent_bytes = sent_bytes .. d; return #d end
     function w:receive()
@@ -132,6 +144,15 @@ check("order: connect BEFORE wrap (ssl.https sequence)",
         end
         return ci ~= nil and wi ~= nil and ci < wi
     end)(), table.concat(seq, " > "))
+check("wrapped socket: settimeout(0) called right after wrap, before handshake", (function()
+    local wi, si, hi = nil, nil, nil
+    for i, e in ipairs(seq) do
+        if e == "wrap" then wi = i end
+        if e == "settimeout:0" and not si then si = i end
+        if e == "handshake" and not hi then hi = i end
+    end
+    return wi ~= nil and si ~= nil and hi ~= nil and wi < si and si < hi
+end)(), table.concat(seq, " > "))
 check("order: wrap -> sni -> handshake -> hostname check", (function()
     local s = table.concat(seq, " ")
     local a = s:find("wrap", 1, true)
