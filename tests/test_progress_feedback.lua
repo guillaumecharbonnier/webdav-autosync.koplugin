@@ -22,9 +22,15 @@ local sched = {}
 -- measuring zero paints. Tests that want repeated paints advance
 -- fake_wall.
 local fake_wall = 100000
+-- Intentional monkey-patch (frozen harness clock); selene's stdlib rule
+-- cannot know a test is doing it on purpose.
+-- selene: allow(incorrect_standard_library_use)
 os.time = function() return fake_wall end
 local shown, closed = {}, {}
-
+-- Declared BEFORE the UIManager stub: the closure below captures it as an
+-- upvalue only if the local already exists here; declared later it would
+-- silently read a nil global and every broadcastEvent threw.
+local events = {}
 local repaints = 0
 package.loaded["ui/uimanager"] = {
     show = function(_, w) table.insert(shown, w) end,
@@ -43,7 +49,6 @@ package.loaded["ui/widget/notification"] = { new = function(_, t)
     return { class = "Notification", text = t.text, timeout = t.timeout }
 end }
 package.loaded["ui/widget/buttondialogtitle"] = { new = function(_, t) return t end }
-local events = {}
 package.loaded["ui/event"] = { new = function(_, name, arg) return { name = name, arg = arg } end }
 package.loaded["logger"] = { dbg = function() end, info = function() end,
                              warn = function() end, error = function() end }

@@ -538,11 +538,42 @@ local function attempt(label, request, key, scheme, host, port, path, method,
         -- Calling source() once and then calling its RESULT was a real
         -- device failure ("attempt to call local 'read'"): with real
         -- ltn12 the first call returns the body STRING.
+        --
+        -- The pump is BOUNDED by the declared Content-Length: a correct
+        -- client sends EXACTLY the bytes it announced, even when the file
+        -- grows underneath it. crash.log was the field case — KOReader (and
+        -- this plugin's own logging) appends to the very file being PUT,
+        -- so an unbounded pump sent the surplus PAST the declared body; the
+        -- server consumed CL bytes and parsed the remainder as the NEXT
+        -- request: every request issued right after a log-file upload 400'd
+        -- on its own connection (the post-PUT get_props), the cache row
+        -- landed without remote fingerprints, and remote_changed's
+        -- conservative rule then conflicted that file forever. A file
+        -- shrinking mid-read (log rotation) ends the source early instead:
+        -- fail the request fast rather than let the server wait on a short
+        -- body and answer garbage.
+        local declared
+        for k, v in pairs(request.headers or {}) do
+            if tostring(k):lower() == "content-length" then declared = tonumber(v) end
+        end
         if request.source then
-            while true do
+            local sent, eof = 0, false
+            while not (declared and sent >= declared) do
                 local chunk = request.source()
-                if chunk == nil then break end
-                if chunk ~= "" and not a_send(chunk) then break end
+                if chunk == nil then eof = true break end
+                if chunk ~= "" then
+                    if declared and sent + #chunk > declared then
+                        chunk = chunk:sub(1, declared - sent)
+                    end
+                    if chunk ~= "" then
+                        if not a_send(chunk) then break end
+                        sent = sent + #chunk
+                    end
+                end
+            end
+            if eof and declared and sent < declared then
+                close_sock()
+                return "request body truncated: sent " .. sent .. " of " .. declared .. " bytes"
             end
         end
 
@@ -663,11 +694,46 @@ local function do_request_async(label, request)
     local block = request._async_block or ASYNC_BLOCK_TIMEOUT
     local key = scheme .. "|" .. host .. "|" .. port
 
+    -- Callers without a rewind hook (the two PROPFIND sites, whose allprop
+    -- body is a few dozen bytes) get a replayable source for free: capture
+    -- the chunks as the first attempt pumps them so a STALE replay resends
+    -- the identical body. The replay source chains the captured prefix
+    -- with the origin: a stale-write failure reaches the replay with the
+    -- source UNtouched (capture empty → origin still yields the full
+    -- body), a stale-read failure with it exhausted (capture holds
+    -- everything → origin stays nil). Bodies that can be large re-read
+    -- their origin instead (upload_file's reset_source) and skip this.
+    if request.source and not request.reset_source then
+        local orig = request.source
+        local captured = {}
+        request.source = function()
+            local chunk = orig()
+            if chunk ~= nil then table.insert(captured, chunk) end
+            return chunk
+        end
+        request.reset_source = function()
+            local i = 0
+            return function()
+                i = i + 1
+                if captured[i] ~= nil then return captured[i] end
+                return orig()
+            end
+        end
+    end
+
     local r1, r2, r3 = attempt(label, request, key, scheme, host, port,
         path, method, block, true)
     if r1 == STALE then
         logger.dbg("webdav_autosync: keep-alive stale key=" .. key
             .. " — reconnecting")
+        -- A replay reaches attempt() a SECOND time with the same request
+        -- table, and a source already pumped to EOF would resend zero
+        -- bytes: a request announcing Content-Length but carrying nothing
+        -- (a bodyless PROPFIND at best, an empty-file PUT silently
+        -- emptying the server's copy at worst). Rebuild the body before
+        -- the replay — from the caller's rewind hook when it has one
+        -- (upload_file re-reads the file), else from the capture below.
+        if request.reset_source then request.source = request.reset_source() end
         return attempt(label, request, key, scheme, host, port,
             path, method, block, false)
     end
@@ -770,6 +836,9 @@ local TRANSIENT_PATTERNS = {
     -- the fix; the runner's offline check aborts the ladder when the
     -- radio is provably down instead.
     "name resolution",
+    -- File truncated (rotated) mid-PUT. Retrying re-opens and re-sizes the
+    -- file, so the retry succeeds where the first attempt raced.
+    "body truncated",
     "internal server error", "bad gateway", "service unavailable",
     "gateway time", "too many requests", "temporarily unavailable",
 }
@@ -1125,6 +1194,26 @@ local function ensure_remote_dirs(server_url, rel_path, username, password)
     return true
 end
 
+--- Bounded file source: yields EXACTLY `size` bytes from `f` (reads in
+--- 8 KiB chunks, nil at the cap), whatever the file does while we read it.
+--- ltn12.source.file runs to EOF — correct only for a file that stands
+--- still. Uploads of a live-appended file (crash.log: KOReader writes to
+--- it while the sync uploads it, including this sync's own log lines) then
+--- emit more bytes than the declared Content-Length and desynchronize the
+--- server's request parser for the request that follows. See the body-pump
+--- note in do_request_async; that pump enforces the cap again as a
+--- belt-and-braces for any other caller.
+local function capped_file_source(f, size)
+    local sent = 0
+    return function()
+        if sent >= size then return nil end
+        local chunk = f:read(math.min(8192, size - sent))
+        if chunk == nil or chunk == "" then return nil end
+        sent = sent + #chunk
+        return chunk
+    end
+end
+
 --- Upload a local file to WebDAV via PUT. Returns true, etag_or_nil on success,
 --- or nil, error_message on failure. Creates parent collections as needed.
 --- Caller must pass an absolute local_path; every in-tree caller does
@@ -1140,6 +1229,10 @@ local function upload_file(remote_url, local_path, username, password)
     local url = url_encode(normalize_url(remote_url))
     local response_body = {}
     logger.dbg("webdav_autosync: PUT prepare url=" .. url .. " size=" .. tostring(size))
+    local function make_source()
+        f:seek("set", 0)
+        return capped_file_source(f, size)
+    end
     local code, headers = do_request("PUT", {
         url = url,
         method = "PUT",
@@ -1147,7 +1240,8 @@ local function upload_file(remote_url, local_path, username, password)
             ["Content-Length"] = tostring(size),
             ["Content-Type"] = "application/octet-stream",
         },
-        source = ltn12.source.file(f),
+        source = make_source(),
+        reset_source = make_source,
         sink = ltn12.sink.table(response_body),
         user = (username and username ~= "") and username or nil,
         password = (password and password ~= "") and password or nil,

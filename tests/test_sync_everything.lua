@@ -49,7 +49,12 @@ package.loaded["ui"] = { show_help = function() end }
 package.loaded["luasettings"] = {}
 package.loaded["datastorage"] = {}
 package.loaded["util"] = { makePath = function() return true end }
-package.loaded["webdav"] = {}
+local walk_cache_log = {}
+package.loaded["webdav"] = {
+    -- Chain owner must toggle the walk cache on at chain start and OFF on
+    -- every close path — record the sequence instead of swallowing it.
+    walk_cache_enable = function(on) table.insert(walk_cache_log, on and "on" or "off") end,
+}
 package.loaded["logger"] = { dbg = function() end, info = function() end,
                              warn = function() end, error = function() end }
 package.loaded["gettext"] = setmetatable({}, { __call = function(_, s) return s end })
@@ -272,5 +277,16 @@ check("failure: not auto-dismissing", sum and (sum.timeout == nil or sum.timeout
 check("failure: lock still balanced", triggers_mock.acquires == 1
     and triggers_mock.releases == 1,
     string.format("a=%d r=%d", triggers_mock.acquires, triggers_mock.releases))
+
+-- Walk-cache close-path contract: every chain that pinned the walk cache
+-- released it. A leaked "on" would serve a stale remote index to the next
+-- chain — the server is somebody else's between chains.
+local on_n, off_n = 0, 0
+for _, v in ipairs(walk_cache_log) do
+    if v == "on" then on_n = on_n + 1 else off_n = off_n + 1 end
+end
+check("walk cache: pinned and released by every chain run",
+    on_n > 0 and on_n == off_n and walk_cache_log[#walk_cache_log] == "off",
+    string.format("on=%d off=%d last=%s", on_n, off_n, tostring(walk_cache_log[#walk_cache_log])))
 
 os.exit(failures == 0 and 0 or 1)

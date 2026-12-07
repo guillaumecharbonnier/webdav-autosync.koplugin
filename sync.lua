@@ -540,6 +540,13 @@ local function diff_indices(remote_index, local_index, cache_files, server_url, 
                         tostring(c.local_size), tostring(l.size),
                         tostring(c.local_hash), tostring(l.hash)))
                 end
+                if rc then
+                    logger.dbg(string.format(
+                        "webdav_autosync: remote-changed rel=%s etag cached=%s now=%s mtime cached=%s now=%s",
+                        rel,
+                        tostring(c.remote_etag), tostring(r.etag),
+                        tostring(c.remote_mtime), tostring(r.mtime)))
+                end
                 if rc and lc then
                     logger.dbg("webdav_autosync: diff rel=" .. rel .. " decision=conflict")
                     table.insert(actions.conflicts, {
@@ -886,6 +893,15 @@ local function apply_action(p, kind, action)
         -- this, the next sync would see remote.mtime differ from cached
         -- remote_mtime and re-download the file we just uploaded.
         local props = webdav.get_props(action.remote_url, p.username, p.password)
+        if not props and not etag_from_put then
+            -- Without props AND without a PUT-echoed ETag the cache row
+            -- lands with NO remote fingerprint, and the next plan's
+            -- conservative remote_changed then reports "server changed" on
+            -- EVERY run — a permanent conflict on any file that also keeps
+            -- changing locally (the crash.log field loop). Name the cause.
+            logger.warn("webdav_autosync: post-upload props fetch failed rel="
+                .. action.rel .. " — cache row lacks remote fingerprints")
+        end
         local remote_after = {
             etag = (props and props.etag) or etag_from_put,
             mtime = props and props.mtime,

@@ -17,7 +17,10 @@ help:
 	@awk 'BEGIN{FS=":.*##"} /^[a-zA-Z_-]+:.*##/ {printf "  \033[36m%-8s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 lint: ## Run selene against all Lua sources
-	selene .
+	# selene >=0.33 exits non-zero on WARNINGS; the repo's policy is
+	# warnings-advisory, errors-fatal (the default when this config was
+	# written). --allow-warnings restores that on current selene.
+	selene . --allow-warnings
 
 parse: ## Parse-check every .lua file with LuaJIT
 	@set -e; for f in $(LUA_FILES); do \
